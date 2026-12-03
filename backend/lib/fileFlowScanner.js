@@ -989,10 +989,9 @@ export async function runFileFlowScan(projectId = 'sycnops', repoDir = null, use
 
   cachedFileFlowAnalysis = result
 
-  // 11. Persist to cache and optional Firebase Firestore
+  // 11. Persist to cache and optional Firebase Firestore (strictly user+repo isolated)
   const cacheKey = `${userId || 'global'}:${projectId}`
   fileFlowCache.set(cacheKey, result)
-  fileFlowCache.set(String(projectId), result)
 
   if (isFirestoreConnected()) {
     try {
@@ -1019,9 +1018,6 @@ export async function getLatestFileFlowAnalysis(projectId = 'sycnops', userId = 
   if (fileFlowCache.has(cacheKey)) {
     return fileFlowCache.get(cacheKey)
   }
-  if (fileFlowCache.has(String(projectId))) {
-    return fileFlowCache.get(String(projectId))
-  }
 
   if (isFirestoreConnected()) {
     try {
@@ -1045,13 +1041,30 @@ export async function getLatestFileFlowAnalysis(projectId = 'sycnops', userId = 
  * Retrieves details and raw code for an individual file.
  */
 export function getFileDetails(relFilePath, repoDir = null) {
-  const cleanPath = relFilePath.replace(/^[/\\]+/, '')
-  const baseDir = (repoDir && fs.existsSync(repoDir)) ? repoDir : rootDir
-  const fullPath = path.resolve(baseDir, cleanPath)
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error('Repository directory not found or unavailable')
+  }
+  const cleanPath = String(relFilePath || '').replace(/^[/\\]+/, '')
+  const resolvedBase = path.resolve(repoDir)
+  const fullPath = path.resolve(resolvedBase, cleanPath)
+  const rel = path.relative(resolvedBase, fullPath)
+  const normLower = rel.replace(/\\/g, '/').toLowerCase()
 
-  if (!fs.existsSync(fullPath) || !fullPath.startsWith(baseDir)) {
+  if (
+    !cleanPath ||
+    rel.startsWith('..') ||
+    path.isAbsolute(rel) ||
+    normLower.startsWith('.git/') ||
+    normLower === '.git' ||
+    normLower.endsWith('.env') ||
+    normLower.includes('/.env') ||
+    !fs.existsSync(fullPath) ||
+    !fs.statSync(fullPath).isFile()
+  ) {
     throw new Error('File not found or access denied')
   }
+
+  const baseDir = resolvedBase
 
   const code = fs.readFileSync(fullPath, 'utf8')
   const ext = path.extname(fullPath).toLowerCase()

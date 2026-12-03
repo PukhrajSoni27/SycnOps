@@ -27,16 +27,26 @@ export interface Repository {
 export interface PullRequest {
   id: number | string
   title: string
+  description?: string
   repo: string
   author: string
   status: string
+  state?: string
+  merged?: boolean
   comments: number
   createdAt: string
+  createdAtRaw?: string
+  updatedAt?: string
+  updatedAtRaw?: string
+  mergedAt?: string | null
+  closedAt?: string | null
   htmlUrl?: string
   number?: number
   draft?: boolean
-  head?: string
-  base?: string
+  head?: string | null
+  base?: string | null
+  avatar?: string
+  source?: 'github' | 'syncops'
   aiFix?: boolean
   prId?: string
   patchIds?: string[]
@@ -48,6 +58,32 @@ export interface PullRequest {
     testsExecuted?: boolean
     testsPassed?: boolean | null
   }
+}
+
+export interface PullRequestMetrics {
+  total: number
+  open: number
+  merged: number
+  closed: number
+  drafts: number
+  aiFixCount: number
+  mergeRate: number
+  contributorsCount: number
+}
+
+export interface PullRequestsWithMetaResponse {
+  data: PullRequest[]
+  metrics: PullRequestMetrics
+  githubError: string | null
+  repoErrors: Array<{ code: string; status: number; message: string; repo: string }>
+}
+
+export interface GitHubAccountStatus {
+  connected: boolean
+  login: string | null
+  tokenPreview: string | null
+  source: string | null
+  updatedAt?: string | null
 }
 
 export interface Issue {
@@ -204,7 +240,11 @@ async function api<T = any>(path: string, options: RequestInit = {}): Promise<T>
     const errorMsg = json.message || (res.status === 500 || res.status === 503
       ? 'Backend service is unavailable. Please ensure the backend server is running on port 5000.'
       : `Request failed (${res.status})`)
-    throw new Error(errorMsg)
+    const err: any = new Error(errorMsg)
+    err.status = res.status
+    err.code = json.error || json.code || `HTTP_${res.status}`
+    err.details = json
+    throw err
   }
   return json
 }
@@ -227,6 +267,44 @@ export async function fetchPullRequests(repoId?: string | number): Promise<PullR
   const query = repoId ? `?repoId=${encodeURIComponent(repoId)}` : ''
   const json = await api(`/pull-requests${query}`)
   return Array.isArray(json.data) ? json.data : []
+}
+
+export async function fetchPullRequestsWithMeta(repoId?: string | number): Promise<PullRequestsWithMetaResponse> {
+  const query = repoId ? `?repoId=${encodeURIComponent(repoId)}` : ''
+  const json = await api(`/pull-requests${query}`)
+  const data: PullRequest[] = Array.isArray(json.data) ? json.data : []
+  return {
+    data,
+    metrics: json.metrics || {
+      total: data.length,
+      open: data.filter((p) => !p.merged && p.status === 'open').length,
+      merged: data.filter((p) => Boolean(p.merged || p.status === 'merged')).length,
+      closed: data.filter((p) => !p.merged && p.status === 'closed').length,
+      drafts: data.filter((p) => Boolean(p.draft)).length,
+      aiFixCount: data.filter((p) => Boolean(p.aiFix)).length,
+      mergeRate: data.length > 0 ? Math.round((data.filter((p) => Boolean(p.merged || p.status === 'merged')).length / data.length) * 100) : 0,
+      contributorsCount: new Set(data.map((p) => p.author).filter(Boolean)).size
+    },
+    githubError: json.githubError || null,
+    repoErrors: Array.isArray(json.repoErrors) ? json.repoErrors : []
+  }
+}
+
+export async function fetchGitHubAccountStatus(): Promise<GitHubAccountStatus> {
+  const json = await api('/github/account')
+  return json.data || { connected: false, login: null, tokenPreview: null, source: null }
+}
+
+export async function saveGitHubAccountToken(token: string): Promise<GitHubAccountStatus> {
+  const json = await api('/github/account', {
+    method: 'POST',
+    body: JSON.stringify({ token })
+  })
+  return json.data
+}
+
+export async function disconnectGitHubAccount(): Promise<void> {
+  await api('/github/account', { method: 'DELETE' })
 }
 
 export async function fetchIssues(repoId?: string | number): Promise<Issue[]> {
@@ -335,6 +413,7 @@ export async function socialLogin(data: {
   idToken: string
   email?: string
   name?: string
+  githubAccessToken?: string
 }): Promise<AuthResponse> {
   return api('/auth/social', { method: 'POST', body: JSON.stringify(data) })
 }
@@ -372,6 +451,13 @@ export async function apiGet(path: string) {
   return api(path)
 }
 
+export async function apiPost(path: string, body?: unknown) {
+  return api(path, {
+    method: 'POST',
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+  })
+}
+
 export interface CodeFlowNode {
   id: string
   stepNumber: number
@@ -380,6 +466,9 @@ export interface CodeFlowNode {
   category: string
   filePath: string
   line: number
+  language?: string
+  detectionMethod?: 'static' | 'inferred' | string
+  evidence?: string
   params: string[]
   calls: string[]
   calledBy: string[]
@@ -395,23 +484,121 @@ export interface CodeFlowOperation {
   id: string
   title: string
   repository: string
+  repositoryId?: string
   description: string
   trigger: string
   apiEndpoint: string
   databaseOperation: string
+  detectionMethod?: 'static' | 'inferred' | string
   totalSteps: number
   nodes: CodeFlowNode[]
 }
 
-export async function fetchCodeFlowOperations(repoId?: string | number): Promise<CodeFlowOperation[]> {
-  const query = repoId ? `?repoId=${encodeURIComponent(repoId)}` : ''
-  const json = await api(`/code-flow/operations${query}`)
+export interface CodeFlowGraphNode {
+  id: string
+  repositoryId: string
+  filePath: string
+  name: string
+  nodeType: 'file' | 'function' | 'class' | 'route' | 'database' | string
+  layer: string
+  language: string
+  line: number
+  endLine?: number
+  params?: string[]
+  superClass?: string | null
+  exports?: string[]
+  importsCount?: number
+  functionsCount?: number
+}
+
+export interface CodeFlowGraphEdge {
+  id: string
+  source: string
+  target: string
+  relationshipType: string
+  detectionMethod: 'static' | 'inferred' | string
+  confidence: 'high' | 'medium' | string
+  sourceFile: string
+  sourceLine: number
+  evidence: string
+}
+
+export interface CodeFlowUnresolved {
+  filePath: string
+  sourceSymbol: string
+  targetExpression: string
+  relationshipType: string
+  line: number
+  reason: string
+}
+
+export interface CodeFlowGraphResponse {
+  repositoryId: string
+  repositoryName: string
+  revisionHash: string
+  analyzedAt: string
+  cacheHit?: boolean
+  languages: Record<string, number>
+  nodes: CodeFlowGraphNode[]
+  edges: CodeFlowGraphEdge[]
+  unresolvedRelationships: CodeFlowUnresolved[]
+  parseErrors: Array<{ filePath: string; language: string; line: number; message: string }>
+  unsupportedFiles: Array<{ path: string; language: string; reason: string }>
+  flows: CodeFlowOperation[]
+  files: Array<{
+    path: string
+    name: string
+    language: string
+    parser: string
+    layer: string
+    linesCount: number
+    functionsCount: number
+    classesCount: number
+    importsCount: number
+    exportsCount: number
+    routesCount: number
+    apiCallsCount: number
+    dbOperationsCount: number
+    hasParseError: boolean
+  }>
+  summary: {
+    totalFilesAnalyzed: number
+    unsupportedFilesCount: number
+    parseErrorsCount: number
+    totalNodes: number
+    totalEdges: number
+    staticEdgesCount: number
+    inferredEdgesCount: number
+    unresolvedCount: number
+    functionsCount: number
+    classesCount: number
+    routesCount: number
+    dbTargetsCount: number
+    flowsCount: number
+  }
+}
+
+export async function fetchCodeFlowGraph(repoId: string | number, refresh = false): Promise<CodeFlowGraphResponse> {
+  const qs = `repoId=${encodeURIComponent(repoId)}${refresh ? '&refresh=true' : ''}`
+  const json = await api(`/code-flow/graph?${qs}`)
+  return json.data
+}
+
+export async function rescanCodeFlow(repoId: string | number): Promise<CodeFlowGraphResponse> {
+  const json = await api('/code-flow/scan', {
+    method: 'POST',
+    body: JSON.stringify({ repoId })
+  })
+  return json.data
+}
+
+export async function fetchCodeFlowOperations(repoId: string | number): Promise<CodeFlowOperation[]> {
+  const json = await api(`/code-flow/operations?repoId=${encodeURIComponent(repoId)}`)
   return json.data || []
 }
 
-export async function fetchCodeFlowTrace(operation: string, repoId?: string | number): Promise<CodeFlowOperation> {
-  const query = repoId ? `&repoId=${encodeURIComponent(repoId)}` : ''
-  const json = await api(`/code-flow/trace?operation=${encodeURIComponent(operation)}${query}`)
+export async function fetchCodeFlowTrace(operation: string, repoId: string | number): Promise<CodeFlowOperation> {
+  const json = await api(`/code-flow/trace?operation=${encodeURIComponent(operation)}&repoId=${encodeURIComponent(repoId)}`)
   return json.data
 }
 

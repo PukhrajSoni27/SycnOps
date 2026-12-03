@@ -1,343 +1,18 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
   Workflow, ArrowDown, Activity, Code2,
-  Copy, Check, Play,
-  Layers, AlertTriangle, FileCode2, Sparkles,
-  Filter, Eye
+  Copy, Check, Play, RefreshCw,
+  Layers, AlertTriangle, FileCode2,
+  Filter, AlertCircle, GitBranch
 } from 'lucide-react'
 import {
-  useCodeFlowOperationsQuery,
-  useCodeFlowTraceQuery,
+  useCodeFlowGraphQuery,
+  useRescanCodeFlowMutation,
   useAnalyzeFileASTMutation
 } from '@/hooks/useApi'
-import { CodeFlowNode } from '@/services/api'
+import { CodeFlowNode, fetchFileDetails } from '@/services/api'
 import { useRepositoryContext } from '@/context/RepositoryContext'
-
-// Fallback operation data matching Campus Lost & Found Registry if server query is pending
-const DEFAULT_OPERATION_FALLBACK = {
-  id: 'report-lost-item',
-  title: 'Report Lost Item',
-  repository: 'campus-lost-found',
-  description: 'A student reports a lost item on campus. The request is validated on the client, sent via REST API, authenticated, handled by the controller, and persisted to Firebase Firestore.',
-  trigger: 'User fills out the form and clicks "Submit Lost Report"',
-  apiEndpoint: 'POST /api/items',
-  databaseOperation: 'collection("items").add() -> Firebase Firestore document write',
-  totalSteps: 8,
-  nodes: [
-    {
-      id: 'step_1',
-      stepNumber: 1,
-      name: 'User submits item',
-      type: 'ui_event',
-      category: 'Frontend UI',
-      filePath: 'frontend/src/pages/LostItem.jsx',
-      line: 24,
-      params: ['event: FormEvent'],
-      calls: ['handleSubmit()'],
-      calledBy: ['<form onSubmit={handleSubmit}> DOM event'],
-      apiEndpoint: 'N/A',
-      dbOperation: 'N/A',
-      branchConditions: ['User must be logged in; otherwise redirect to /login'],
-      errorHandling: 'Prevents default event; displays inline toast error if form is dirty',
-      summary: 'Student fills out title, location, category, date lost, and photo URL, then clicks the Submit button.',
-      codeSnippet: `// frontend/src/pages/LostItem.jsx:24
-export default function LostItemForm() {
-  const [formData, setFormData] = useState({ title: '', location: '', category: 'electronics' });
-  const [loading, setLoading] = useState(false);
-
-  return (
-    <form onSubmit={handleSubmit} className="lost-item-card">
-      <input name="title" value={formData.title} onChange={handleChange} required />
-      <button type="submit" disabled={loading}>
-        {loading ? 'Submitting...' : 'Report Lost Item'}
-      </button>
-    </form>
-  );
-}`
-    },
-    {
-      id: 'step_2',
-      stepNumber: 2,
-      name: 'handleSubmit()',
-      type: 'function',
-      category: 'Client Validation',
-      filePath: 'frontend/src/pages/LostItem.jsx',
-      line: 42,
-      params: ['e: React.FormEvent'],
-      calls: ['validateForm()', 'createLostItem()'],
-      calledBy: ['LostItem.jsx onSubmit'],
-      apiEndpoint: 'N/A',
-      dbOperation: 'N/A',
-      branchConditions: [
-        'if (!formData.title.trim()) -> toast.error("Title is required")',
-        'if (!formData.location) -> toast.error("Campus location is required")'
-      ],
-      errorHandling: 'Stops execution and highlights erroneous input fields in red without network transmission.',
-      summary: 'Validates input constraints (non-empty title, valid campus zone, valid timestamp) before dispatching network request.',
-      codeSnippet: `// frontend/src/pages/LostItem.jsx:42
-async function handleSubmit(e) {
-  e.preventDefault();
-  if (!formData.title || formData.title.trim().length < 3) {
-    return toast.error('Item title must be at least 3 characters.');
-  }
-  if (!formData.location) {
-    return toast.error('Please specify the campus building / location.');
-  }
-
-  try {
-    setLoading(true);
-    const item = await createLostItem(formData);
-    toast.success('Lost item report filed successfully!');
-    navigate('/items/' + item.id);
-  } catch (err) {
-    toast.error(err.message || 'Submission failed.');
-  } finally {
-    setLoading(false);
-  }
-}`
-    },
-    {
-      id: 'step_3',
-      stepNumber: 3,
-      name: 'createLostItem()',
-      type: 'api_client',
-      category: 'API Client Service',
-      filePath: 'frontend/src/services/itemsApi.js',
-      line: 15,
-      params: ['itemData: CreateItemPayload'],
-      calls: ['fetch("/api/items")', 'authHeaders()'],
-      calledBy: ['handleSubmit() in LostItem.jsx:48'],
-      apiEndpoint: 'POST /api/items',
-      dbOperation: 'N/A',
-      branchConditions: ['if (!res.ok) -> throws Error(data.message || HTTP Status)'],
-      errorHandling: 'Catches network timeouts, 401 token expiration, and 400 validation failures.',
-      summary: 'Serializes payload to JSON, attaches Bearer JWT authorization token from localStorage, and initiates HTTP POST fetch.',
-      codeSnippet: `// frontend/src/services/itemsApi.js:15
-export async function createLostItem(itemData) {
-  const token = localStorage.getItem('sycnops_token');
-  const res = await fetch('/api/items', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: \`Bearer \${token}\`
-    },
-    body: JSON.stringify(itemData)
-  });
-
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.message || \`HTTP request failed with status \${res.status}\`);
-  }
-  return data.item;
-}`
-    },
-    {
-      id: 'step_4',
-      stepNumber: 4,
-      name: 'POST /api/items',
-      type: 'api_route',
-      category: 'Express API Router',
-      filePath: 'backend/routes/itemRoutes.js',
-      line: 18,
-      params: ['req: Request', 'res: Response'],
-      calls: ['authenticate()', 'createItem()'],
-      calledBy: ['Express HTTP Router Matcher'],
-      apiEndpoint: 'POST /api/items',
-      dbOperation: 'N/A',
-      branchConditions: ['Route matches method POST and exact path /api/items'],
-      errorHandling: 'Express 404 handler if path mismatch; forwards unhandled exceptions to global error middleware.',
-      summary: 'Express router maps the incoming HTTP POST request, pipes through the auth middleware pipeline, and delegates to the controller.',
-      codeSnippet: `// backend/routes/itemRoutes.js:18
-import express from 'express';
-import { authenticate } from '../middleware/auth.js';
-import { createItem, getItems } from '../controllers/itemController.js';
-
-const router = express.Router();
-
-// Register new lost/found item report
-router.post('/items', authenticate, createItem);
-
-export default router;`
-    },
-    {
-      id: 'step_5',
-      stepNumber: 5,
-      name: 'authenticate()',
-      type: 'middleware',
-      category: 'Auth Middleware',
-      filePath: 'backend/middleware/auth.js',
-      line: 12,
-      params: ['req: Request', 'res: Response', 'next: NextFunction'],
-      calls: ['jwt.verify()', 'next()'],
-      calledBy: ['itemRoutes.js:21'],
-      apiEndpoint: 'POST /api/items',
-      dbOperation: 'Optional User.findById(decoded.id)',
-      branchConditions: [
-        'if (!authHeader?.startsWith("Bearer ")) -> 401 Unauthorized',
-        'if (jwt.verify fails / expired) -> 401 Invalid Token'
-      ],
-      errorHandling: 'Returns HTTP 401 JSON immediately; blocks downstream controller execution.',
-      summary: 'Verifies the HMAC-SHA256 signature of the JWT token, extracts user ID, and attaches user context to req.user.',
-      codeSnippet: `// backend/middleware/auth.js:12
-import jwt from 'jsonwebtoken';
-
-export function authenticate(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ success: false, message: 'Authorization token required.' });
-  }
-
-  const token = authHeader.split(' ')[1];
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = decoded;
-    next();
-  } catch (err) {
-    return res.status(401).json({ success: false, message: 'Session expired. Please log in again.' });
-  }
-}`
-    },
-    {
-      id: 'step_6',
-      stepNumber: 6,
-      name: 'createItem()',
-      type: 'controller',
-      category: 'Controller Logic',
-      filePath: 'backend/controllers/itemController.js',
-      line: 28,
-      params: ['req: AuthenticatedRequest', 'res: Response'],
-      calls: ['validateItemData()', 'Item.create()'],
-      calledBy: ['itemRoutes.js:21 after authenticate()'],
-      apiEndpoint: 'POST /api/items',
-      dbOperation: 'Delegates to Firebase Firestore collection write',
-      branchConditions: [
-        'if (!validation.isValid) -> res.status(400).json({ errors })',
-        'if (database error) -> res.status(500).json({ error })'
-      ],
-      errorHandling: 'Encapsulated in try/catch block; logs stack trace and returns sanitized client error.',
-      summary: 'Extracts request body, coordinates business validation, constructs model instance, and dispatches to database.',
-      codeSnippet: `// backend/controllers/itemController.js:28
-import Item from '../models/Item.js';
-import { validateItemData } from './validation.js';
-
-export async function createItem(req, res) {
-  try {
-    const { title, description, category, location, dateLost, imageUrl } = req.body;
-
-    const validation = validateItemData({ title, category, location });
-    if (!validation.isValid) {
-      return res.status(400).json({ success: false, errors: validation.errors });
-    }
-
-    const newItem = await Item.create({
-      reporter: req.user.id,
-      title: title.trim(),
-      description: description || '',
-      category,
-      location,
-      dateLost: dateLost || new Date(),
-      status: 'reported',
-      imageUrl: imageUrl || null
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: 'Item registered successfully.',
-      item: newItem
-    });
-  } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
-  }
-}`
-    },
-    {
-      id: 'step_7',
-      stepNumber: 7,
-      name: 'Validate item data (Firestore Schema)',
-      type: 'model_validation',
-      category: 'Model & Schema Guard',
-      filePath: 'backend/models/Item.js',
-      line: 32,
-      params: ['docData: ItemPayload'],
-      calls: ['validateFirestoreDocument()'],
-      calledBy: ['createItem() in itemController.js:40'],
-      apiEndpoint: 'N/A',
-      dbOperation: 'Pre-save schema validation check',
-      branchConditions: [
-        'title: required, minlength: 3, maxlength: 120',
-        'category: enum ["electronics", "documents", "clothing", "keys", "other"]',
-        'location: required, trim'
-      ],
-      errorHandling: 'ValidationError thrown if any field fails Firestore document constraints.',
-      summary: 'Validates document attributes, applies default fields (status="reported"), and enforces schema types for Firestore.',
-      codeSnippet: `// backend/models/Item.js:32
-export function validateItem(doc) {
-  if (!doc.title || doc.title.length < 3) throw new Error('Title is required');
-  if (!['electronics', 'documents', 'clothing', 'keys', 'other'].includes(doc.category)) {
-    throw new Error('Invalid item category');
-  }
-  return {
-    ...doc,
-    status: doc.status || 'reported',
-    createdAt: new Date()
-  };
-}`
-    },
-    {
-      id: 'step_8',
-      stepNumber: 8,
-      name: 'Save item in Firebase Firestore',
-      type: 'database',
-      category: 'Database Storage',
-      filePath: 'Firebase Firestore / items collection',
-      line: 1,
-      params: ['document: Firestore Document'],
-      calls: ['db.collection("items").add()'],
-      calledBy: ['Firebase Admin SDK / Firestore Client'],
-      apiEndpoint: 'N/A',
-      dbOperation: 'Firestore write -> collection("items").doc(id).set(data)',
-      branchConditions: ['Document validation; security rules authorization check'],
-      errorHandling: 'Permission denied or quota limit error triggers FirebaseFirestoreError.',
-      summary: 'Database persists document to Firebase Cloud Firestore, allocates unique document ID, and syncs indexes.',
-      codeSnippet: `// Firebase Cloud Firestore Engine Operation:
-await db.collection("items").add({
-  "id": "doc_9e881661_2026",
-  "reporter": "usr_pukhraj_soni",
-  "title": "MacBook Air M2 - Silver",
-  "category": "electronics",
-  "location": "Science Library, 2nd Floor Study Room",
-  "status": "reported",
-  "dateLost": new Date("2026-11-09T18:30:00.000Z"),
-  "createdAt": new Date("2026-11-09T22:20:14.102Z"),
-  "updatedAt": new Date("2026-11-09T22:20:14.102Z")
-});
-// Firestore Write Result: WriteResult { writeTime: 2026-11-09T22:20:14.150Z } -> Acknowledged`
-    }
-  ]
-}
-
-const SAMPLE_CUSTOM_CODE = `// Sample application component to parse with AST
-import { useState } from 'react';
-import { apiPost } from '../services/api';
-
-export function submitLostReport(reportData) {
-  if (!reportData.title) {
-    throw new Error('Title is mandatory');
-  }
-  return sendItemToBackend(reportData);
-}
-
-async function sendItemToBackend(data) {
-  const result = await apiPost('/api/items', data);
-  logAnalyticsEvent('item_reported', { id: result.id });
-  return result;
-}
-
-function logAnalyticsEvent(eventName, payload) {
-  console.log('[Telemetry]', eventName, payload);
-}
-`
 
 export default function CodeFlow() {
   const { selectedRepo, selectedRepoId } = useRepositoryContext()
@@ -347,43 +22,99 @@ export default function CodeFlow() {
   const initialOp = searchParams.get('op') || ''
 
   const [selectedOperationId, setSelectedOperationId] = useState(initialOp)
-  const [activeTab, setActiveTab] = useState<'flowchart' | 'ast-analyzer' | 'call-hierarchy'>('flowchart')
+  const [activeTab, setActiveTab] = useState<'flowchart' | 'call-hierarchy' | 'ast-analyzer'>('flowchart')
+  const [relationshipFilter, setRelationshipFilter] = useState<string>('all')
   const [copiedSnippet, setCopiedSnippet] = useState(false)
 
-  // Live AST Custom Code Parser State
-  const [customCodeInput, setCustomCodeInput] = useState(SAMPLE_CUSTOM_CODE)
+  // Live AST Analyzer State (loads real repository file or user-pasted code — never hardcoded demo)
+  const [selectedAstFile, setSelectedAstFile] = useState<string>('')
+  const [customCodeInput, setCustomCodeInput] = useState('')
+  const [loadingFileCode, setLoadingFileCode] = useState(false)
   const [astAnalysisResult, setAstAnalysisResult] = useState<any>(null)
 
-  // API Queries for current repo
-  const { data: operationsList = [], isLoading: isOpsLoading } = useCodeFlowOperationsQuery(repoId)
+  const {
+    data: graphData,
+    isLoading: isGraphLoading,
+    isError: isGraphError,
+    error: graphError,
+    refetch: refetchGraph
+  } = useCodeFlowGraphQuery(repoId)
 
-  // Automatically select first available operation for the repo
-  useEffect(() => {
-    if (operationsList.length > 0) {
-      if (!selectedOperationId || !operationsList.some(op => op.id === selectedOperationId)) {
-        setSelectedOperationId(operationsList[0].id)
-      }
-    }
-  }, [operationsList, selectedOperationId])
-
-  const { data: traceData, isLoading: _isTraceLoading } = useCodeFlowTraceQuery(selectedOperationId, repoId)
+  const rescanMutation = useRescanCodeFlowMutation()
   const analyzeASTMutation = useAnalyzeFileASTMutation()
 
-  const hasRepoAndOps = Boolean(repoId) && operationsList.length > 0
-  const currentOperation = hasRepoAndOps
-    ? (traceData || operationsList.find(op => op.id === selectedOperationId) || operationsList[0])
-    : null
-  const nodes = currentOperation?.nodes || []
-  const [selectedNode, setSelectedNode] = useState<CodeFlowNode | null>(nodes[0] || null)
+  const flows = useMemo(() => graphData?.flows || [], [graphData])
+  const edges = useMemo(() => graphData?.edges || [], [graphData])
+  const nodesMap = useMemo(() => {
+    const map = new Map<string, any>()
+    for (const n of graphData?.nodes || []) map.set(n.id, n)
+    return map
+  }, [graphData])
+  const unresolvedList = useMemo(() => graphData?.unresolvedRelationships || [], [graphData])
+  const parseErrors = useMemo(() => graphData?.parseErrors || [], [graphData])
+  const unsupportedFiles = useMemo(() => graphData?.unsupportedFiles || [], [graphData])
+  const parsedFiles = useMemo(() => graphData?.files || [], [graphData])
 
-  // Sync selected node when operation changes
+  // Reset operation, error & AST inspector state whenever active repository changes
   useEffect(() => {
-    if (nodes.length > 0) {
-      setSelectedNode(nodes[0])
-    } else {
-      setSelectedNode(null)
+    setSelectedOperationId('')
+    setSelectedNode(null)
+    setRelationshipFilter('all')
+    setAstAnalysisResult(null)
+    setSelectedAstFile('')
+    setCustomCodeInput('')
+    rescanMutation.reset()
+    analyzeASTMutation.reset()
+    if (searchParams.has('op')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('op')
+      setSearchParams(next, { replace: true })
     }
-  }, [selectedOperationId, traceData, repoId, operationsList.length])
+  }, [repoId])
+
+  // Select first real flow when graph loads
+  useEffect(() => {
+    if (flows.length > 0) {
+      if (!selectedOperationId || !flows.some((op) => op.id === selectedOperationId)) {
+        setSelectedOperationId(flows[0].id)
+      }
+    } else if (selectedOperationId) {
+      setSelectedOperationId('')
+    }
+  }, [flows, selectedOperationId])
+
+  const currentOperation = useMemo(() => {
+    if (!repoId || flows.length === 0) return null
+    return flows.find((op) => op.id === selectedOperationId) || flows[0]
+  }, [repoId, flows, selectedOperationId])
+
+  const steps: CodeFlowNode[] = useMemo(() => currentOperation?.nodes || [], [currentOperation])
+  const [selectedNode, setSelectedNode] = useState<CodeFlowNode | null>(null)
+
+  useEffect(() => {
+    setSelectedNode(steps.length > 0 ? steps[0] : null)
+  }, [steps])
+
+  // Load real repository file into Live AST Analyzer
+  const handleLoadRepoFile = async (relPath: string) => {
+    setSelectedAstFile(relPath)
+    if (!relPath || !repoId) return
+    setLoadingFileCode(true)
+    setAstAnalysisResult(null)
+    try {
+      const detail = await fetchFileDetails(relPath, repoId)
+      const content = detail?.code || ''
+      setCustomCodeInput(content)
+      if (content) {
+        const res = await analyzeASTMutation.mutateAsync({ code: content, filePath: relPath })
+        setAstAnalysisResult(res)
+      }
+    } catch (err: any) {
+      setAstAnalysisResult({ error: err.message || 'Failed to read file from repository.' })
+    } finally {
+      setLoadingFileCode(false)
+    }
+  }
 
   const handleCopySnippet = (snippet: string) => {
     navigator.clipboard.writeText(snippet)
@@ -392,30 +123,43 @@ export default function CodeFlow() {
   }
 
   const handleRunLiveASTAnalysis = async () => {
-    const result = await analyzeASTMutation.mutateAsync({ code: customCodeInput, filePath: 'UserComponent.jsx' })
-    setAstAnalysisResult(result)
+    if (!customCodeInput.trim()) return
+    try {
+      const result = await analyzeASTMutation.mutateAsync({
+        code: customCodeInput,
+        filePath: selectedAstFile || 'snippet.ts'
+      })
+      setAstAnalysisResult(result)
+    } catch (err: any) {
+      setAstAnalysisResult({ error: err?.message || 'Failed to parse code AST.' })
+    }
   }
 
-  // Node Category Badge Colors
+  const filteredEdges = useMemo(() => {
+    if (relationshipFilter === 'all') return edges
+    return edges.filter((e) => e.relationshipType === relationshipFilter)
+  }, [edges, relationshipFilter])
+
+  const relationshipTypes = useMemo(() => {
+    return Array.from(new Set(edges.map((e) => e.relationshipType)))
+  }, [edges])
+
   const getCategoryColor = (category: string) => {
     switch (category) {
-      case 'Frontend UI':
-      case 'Client Validation':
+      case 'frontend':
         return { bg: 'rgba(56,189,248,0.12)', text: '#38BDF8', border: 'rgba(56,189,248,0.3)' }
-      case 'API Client Service':
-      case 'Express API Router':
+      case 'route':
+      case 'controller':
         return { bg: 'rgba(168,85,247,0.12)', text: '#A855F7', border: 'rgba(168,85,247,0.3)' }
-      case 'Auth Middleware':
+      case 'middleware':
         return { bg: 'rgba(245,158,11,0.12)', text: '#F59E0B', border: 'rgba(245,158,11,0.3)' }
-      case 'Controller Logic':
+      case 'service':
         return { bg: 'rgba(16,185,129,0.12)', text: '#10B981', border: 'rgba(16,185,129,0.3)' }
-      case 'Model & Schema Guard':
-        return { bg: 'rgba(236,72,153,0.12)', text: '#EC4899', border: 'rgba(236,72,153,0.3)' }
-      case 'Database Storage':
-      case 'Database Operation':
+      case 'model':
+      case 'database':
         return { bg: 'rgba(239,68,68,0.12)', text: '#EF4444', border: 'rgba(239,68,68,0.3)' }
       default:
-        return { bg: 'rgba(89,9,7,0.4)', text: '#E8D2B5', border: 'rgba(232,210,181,0.3)' }
+        return { bg: 'rgba(232,210,181,0.12)', text: '#E8D2B5', border: 'rgba(232,210,181,0.3)' }
     }
   }
 
@@ -423,53 +167,34 @@ export default function CodeFlow() {
     backgroundColor: 'var(--bg-card)',
     backdropFilter: 'blur(12px)',
     border: '1px solid var(--border)',
-    borderRadius: '16px',
-    boxShadow: '0 8px 32px rgba(0,0,0,0.4)',
+    borderRadius: '14px'
   }
 
   return (
-    <div style={{ maxWidth: '1440px', margin: '0 auto', padding: '32px 24px' }}>
-      {/* ── Page Header ── */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 20, marginBottom: 28 }}>
+    <div style={{ padding: '24px 32px 64px', maxWidth: '1440px', margin: '0 auto' }}>
+
+      {/* ── Top Header & Operation Selector ── */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 16, marginBottom: 24 }}>
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                fontFamily: 'var(--font-tech)',
-                fontSize: '11px',
-                letterSpacing: '0.12em',
-                textTransform: 'uppercase',
-                padding: '4px 10px',
-                borderRadius: '999px',
-                backgroundColor: 'rgba(89,9,7,0.45)',
-                color: '#E8D2B5',
-                border: '1px solid rgba(232, 210, 181, 0.35)',
-                boxShadow: '0 2px 8px rgba(89,9,7,0.4)',
-              }}
-            >
-              <Workflow size={12} color="#E8D2B5" /> Code Flow Analyzer
-            </span>
-            <span style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', color: '#10B981', display: 'flex', alignItems: 'center', gap: 4 }}>
-              <Sparkles size={11} /> AST Parser Active (@babel/parser)
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+            <Workflow size={16} color="#E8D2B5" />
+            <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', letterSpacing: '0.18em', color: '#E8D2B5', textTransform: 'uppercase' }}>
+              STATIC AST CODE FLOW & RELATIONSHIP ANALYZER
             </span>
           </div>
-
-          <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: 'clamp(28px, 4vw, 42px)', fontWeight: 400, color: 'var(--text)', margin: '0 0 6px 0', letterSpacing: '-0.02em' }}>
-            Code Flow Execution Sequence
+          <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: '32px', fontWeight: 400, color: 'var(--text)', margin: 0, letterSpacing: '-0.02em' }}>
+            Code Flow Execution Tracing
           </h1>
-          <p style={{ fontFamily: 'var(--font-sans)', fontSize: '14px', color: 'var(--text-muted)', margin: 0, maxWidth: '720px' }}>
-            Explains how operations execute end-to-end: function sequence, caller-callee relations, API routes, database queries, conditional branches, and line-level code references.
+          <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', marginTop: 6, maxWidth: '720px' }}>
+            Statically parsed relationships from the active repository&apos;s actual source files: imports, functions, call sites, routes, handlers, database operations, and unresolved references.
           </p>
         </div>
 
-        {/* Operation Picker & Meta Actions */}
+        {/* Operation Selector & Actions */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <div>
             <label style={{ display: 'block', fontFamily: 'var(--font-tech)', fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: 4 }}>
-              Operation to Analyze
+              Execution Path to Inspect
             </label>
             <select
               value={selectedOperationId}
@@ -477,6 +202,7 @@ export default function CodeFlow() {
                 setSelectedOperationId(e.target.value)
                 setSearchParams({ op: e.target.value })
               }}
+              disabled={!repoId || flows.length === 0}
               style={{
                 padding: '9px 16px',
                 borderRadius: '8px',
@@ -486,27 +212,52 @@ export default function CodeFlow() {
                 fontFamily: 'var(--font-tech)',
                 fontSize: '12px',
                 fontWeight: 600,
-                cursor: 'pointer',
-                boxShadow: '0 2px 8px rgba(0,0,0,0.3)'
+                cursor: repoId && flows.length > 0 ? 'pointer' : 'not-allowed',
+                boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
+                maxWidth: 360
               }}
             >
-              {operationsList.length > 0 ? (
-                operationsList.map((op: any) => (
+              {flows.length > 0 ? (
+                flows.map((op) => (
                   <option key={op.id} value={op.id}>
-                    {op.repository ? `${op.repository}: ` : ''}{op.title}
+                    {op.title}
                   </option>
                 ))
               ) : (
                 <option value="">
                   {!repoId
-                    ? 'No repository connected'
-                    : isOpsLoading
-                      ? 'Scanning repository operations...'
+                    ? 'No repository selected'
+                    : isGraphLoading
+                      ? 'Parsing repository source files...'
                       : 'No execution flows detected'}
                 </option>
               )}
             </select>
           </div>
+
+          {repoId && (
+            <button
+              onClick={() => rescanMutation.mutate(repoId)}
+              disabled={rescanMutation.isPending || isGraphLoading}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '9px 16px',
+                borderRadius: '8px',
+                background: 'rgba(16,185,129,0.1)',
+                border: '1px solid rgba(16,185,129,0.3)',
+                color: '#10B981',
+                fontFamily: 'var(--font-tech)',
+                fontSize: '12px',
+                cursor: rescanMutation.isPending ? 'not-allowed' : 'pointer',
+                marginTop: 18
+              }}
+            >
+              <RefreshCw size={13} style={{ animation: rescanMutation.isPending ? 'spin 1s linear infinite' : 'none' }} />
+              {rescanMutation.isPending ? 'Scanning...' : 'Re-scan AST'}
+            </button>
+          )}
 
           <Link
             to="/pipeline"
@@ -530,8 +281,66 @@ export default function CodeFlow() {
         </div>
       </div>
 
-      {/* ── Operation Header Banner ── */}
-      {!currentOperation ? (
+      {/* ── Real Repository Summary Bar ── */}
+      {graphData && !isGraphError && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, marginBottom: 20 }}>
+          {[
+            { label: 'Files Analyzed', val: graphData.summary.totalFilesAnalyzed, color: '#E8D2B5' },
+            { label: 'Functions', val: graphData.summary.functionsCount, color: '#34d399' },
+            { label: 'Routes', val: graphData.summary.routesCount, color: '#A855F7' },
+            { label: 'Static Edges', val: graphData.summary.staticEdgesCount, color: '#38BDF8' },
+            { label: 'Inferred Edges', val: graphData.summary.inferredEdgesCount, color: '#F59E0B' },
+            { label: 'Unresolved', val: graphData.summary.unresolvedCount, color: graphData.summary.unresolvedCount > 0 ? '#EF4444' : 'var(--text-muted)' },
+            { label: 'Unsupported Files', val: graphData.summary.unsupportedFilesCount, color: 'var(--text-muted)' }
+          ].map((stat) => (
+            <div key={stat.label} style={{ ...cardStyle, padding: '12px 16px' }}>
+              <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase', display: 'block' }}>
+                {stat.label}
+              </span>
+              <span style={{ fontFamily: 'var(--font-serif)', fontSize: '22px', color: stat.color }}>
+                {stat.val}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* ── Error State (Real API Errors Surfaced) ── */}
+      {repoId && (isGraphError || rescanMutation.isError) && (
+        <div style={{ ...cardStyle, padding: '28px', marginBottom: 24, border: '1px solid rgba(239,68,68,0.4)', backgroundColor: 'rgba(239,68,68,0.08)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <AlertCircle size={24} color="#EF4444" />
+              <div>
+                <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '18px', color: '#F87171', margin: 0 }}>
+                  Failed to Analyze Repository Code Flow
+                </h3>
+                <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: '#fca5a5', margin: '4px 0 0 0' }}>
+                  {((rescanMutation.isError ? rescanMutation.error : graphError) as Error)?.message || 'Unable to parse repository source files.'}
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => refetchGraph()}
+              style={{
+                padding: '8px 16px',
+                borderRadius: '8px',
+                backgroundColor: 'rgba(239,68,68,0.2)',
+                border: '1px solid #EF4444',
+                color: '#FFF',
+                fontFamily: 'var(--font-tech)',
+                fontSize: '12px',
+                cursor: 'pointer'
+              }}
+            >
+              Retry Analysis
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ── Operation Header Banner / Empty States ── */}
+      {!repoId || isGraphLoading || (!isGraphError && !currentOperation) ? (
         <div
           style={{
             ...cardStyle,
@@ -544,14 +353,18 @@ export default function CodeFlow() {
         >
           <Workflow size={34} color="var(--text-dim)" style={{ margin: '0 auto 14px' }} />
           <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '22px', color: 'var(--text)', margin: '0 0 8px 0' }}>
-            {!repoId ? 'No Repository Selected' : isOpsLoading ? 'Analyzing Repository Code Flow...' : 'No Execution Flows Detected'}
-          </h3>
-          <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', margin: '0 auto 20px', maxWidth: '520px' }}>
             {!repoId
-              ? 'Import a GitHub repository in Repositories to trace end-to-end functions, API routes, and database calls.'
-              : isOpsLoading
-                ? 'Parsing source files and call chains for the active repository.'
-                : 'No HTTP endpoints or traceable call sequences were extracted from this repository.'}
+              ? 'No Repository Selected'
+              : isGraphLoading
+                ? 'Parsing Repository Source Files...'
+                : 'No Execution Flows Detected'}
+          </h3>
+          <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', margin: '0 auto 20px', maxWidth: '560px' }}>
+            {!repoId
+              ? 'Select or import a GitHub repository in Repositories to analyze real AST imports, functions, routes, and call chains.'
+              : isGraphLoading
+                ? 'Running language-aware AST parsers on the selected repository.'
+                : `Analyzed ${graphData?.summary.totalFilesAnalyzed ?? 0} supported file(s) and ${unsupportedFiles.length} unsupported file(s) in ${selectedRepo?.fullName || 'this repository'}, but found no functions, routes, or call relationships.`}
           </p>
           {!repoId && (
             <Link
@@ -574,7 +387,7 @@ export default function CodeFlow() {
             </Link>
           )}
         </div>
-      ) : (
+      ) : currentOperation && (
         <div
           style={{
             ...cardStyle,
@@ -590,7 +403,7 @@ export default function CodeFlow() {
           }}
         >
           <div style={{ maxWidth: '780px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6, flexWrap: 'wrap' }}>
               <span style={{ fontFamily: 'var(--font-serif)', fontSize: '20px', color: '#E8D2B5', fontWeight: 500 }}>
                 {currentOperation.title}
               </span>
@@ -598,8 +411,13 @@ export default function CodeFlow() {
                 {currentOperation.repository}
               </span>
               <span style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', padding: '2px 8px', borderRadius: '4px', background: 'rgba(16,185,129,0.1)', color: '#10B981' }}>
-                {nodes.length} Execution Steps
+                {steps.length} Parsed Step{steps.length === 1 ? '' : 's'}
               </span>
+              {currentOperation.detectionMethod && (
+                <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', padding: '2px 8px', borderRadius: '4px', background: currentOperation.detectionMethod === 'static' ? 'rgba(56,189,248,0.15)' : 'rgba(245,158,11,0.15)', color: currentOperation.detectionMethod === 'static' ? '#38BDF8' : '#F59E0B', textTransform: 'uppercase' }}>
+                  {currentOperation.detectionMethod}
+                </span>
+              )}
             </div>
             <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', margin: 0, lineHeight: 1.6 }}>
               {currentOperation.description}
@@ -620,11 +438,11 @@ export default function CodeFlow() {
       )}
 
       {/* ── Tab Switcher ── */}
-      <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border)', paddingBottom: '16px', marginBottom: '28px' }}>
+      <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border)', paddingBottom: '16px', marginBottom: '28px', flexWrap: 'wrap' }}>
         {[
-          { id: 'flowchart', label: 'Interactive Flowchart & Code Inspector', icon: Workflow },
-          { id: 'call-hierarchy', label: 'Function Call Hierarchy (AST Map)', icon: Layers },
-          { id: 'ast-analyzer', label: 'Live Babel AST File Analyzer', icon: FileCode2 }
+          { id: 'flowchart', label: 'Execution Flow & Code Inspector', icon: Workflow },
+          { id: 'call-hierarchy', label: `Relationships & Unresolved (${edges.length} edges · ${unresolvedList.length} unresolved)`, icon: Layers },
+          { id: 'ast-analyzer', label: 'Live AST File Analyzer', icon: FileCode2 }
         ].map((tab) => {
           const Icon = tab.icon
           const isActive = activeTab === tab.id
@@ -645,7 +463,7 @@ export default function CodeFlow() {
                 fontSize: '12px',
                 fontWeight: 600,
                 cursor: 'pointer',
-                transition: 'all 0.2s',
+                transition: 'all 0.2s'
               }}
             >
               <Icon size={14} />
@@ -655,37 +473,33 @@ export default function CodeFlow() {
         })}
       </div>
 
-      {/* ═════════════════════════════════════════════════════════════════════ */}
-      {/* ── TAB 1: INTERACTIVE FLOWCHART & INSPECTOR (Matching Image) ── */}
-      {/* ═════════════════════════════════════════════════════════════════════ */}
+      {/* ── TAB 1: EXECUTION FLOW & SOURCE CODE INSPECTOR ── */}
       {activeTab === 'flowchart' && currentOperation && selectedNode && (
         <div className="s-codeflow-grid">
-          
+
           {/* Left Column: Visual Step-by-Step Flowchart */}
           <div className="s-codeflow-left" style={{ ...cardStyle, padding: '24px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
               <div>
                 <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '18px', color: 'var(--text)', margin: '0 0 2px 0' }}>
-                  Execution Sequence
+                  Resolved Call Chain
                 </h3>
                 <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
-                  Click any step to inspect AST metadata and actual code
+                  Click any node to inspect real AST metadata and file location
                 </span>
               </div>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#10B981' }}>
-                Full-Stack Trace
+                Evidence-Backed
               </span>
             </div>
 
-            {/* Vertical Flow Diagram Nodes */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0px' }}>
-              {nodes.map((node, index) => {
+              {steps.map((node, index) => {
                 const isSelected = selectedNode.id === node.id
                 const catCfg = getCategoryColor(node.category)
 
                 return (
                   <div key={node.id} style={{ display: 'flex', flexDirection: 'column' }}>
-                    {/* Flowchart Node Card */}
                     <div
                       onClick={() => setSelectedNode(node)}
                       style={{
@@ -701,15 +515,16 @@ export default function CodeFlow() {
                           ? '0 0 20px rgba(89,9,7,0.6), inset 0 0 12px rgba(232,210,181,0.08)'
                           : 'none',
                         cursor: 'pointer',
-                        transition: 'all 0.18s ease',
+                        transition: 'all 0.18s ease'
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                           <span
                             style={{
                               width: 24,
                               height: 24,
+                              flexShrink: 0,
                               borderRadius: '50%',
                               backgroundColor: isSelected ? '#590907' : 'rgba(255,255,255,0.06)',
                               border: `1px solid ${isSelected ? '#E8D2B5' : 'rgba(255,255,255,0.15)'}`,
@@ -724,7 +539,7 @@ export default function CodeFlow() {
                           >
                             {node.stepNumber}
                           </span>
-                          <span style={{ fontFamily: 'var(--font-serif)', fontSize: '15px', fontWeight: 600, color: isSelected ? '#E8D2B5' : 'var(--text)' }}>
+                          <span style={{ fontFamily: 'var(--font-serif)', fontSize: '15px', fontWeight: 600, color: isSelected ? '#E8D2B5' : 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {node.name}
                           </span>
                         </div>
@@ -740,29 +555,28 @@ export default function CodeFlow() {
                             backgroundColor: catCfg.bg,
                             color: catCfg.text,
                             border: `1px solid ${catCfg.border}`,
-                            fontWeight: 600
+                            fontWeight: 600,
+                            flexShrink: 0
                           }}
                         >
                           {node.category}
                         </span>
                       </div>
 
-                      {/* File location & line reference */}
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: isSelected ? '#a1a1aa' : 'var(--text-dim)' }}>
-                          <FileCode2 size={12} />
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)', gap: 8 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: isSelected ? '#a1a1aa' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <FileCode2 size={12} style={{ flexShrink: 0 }} />
                           {node.filePath}:{node.line}
                         </span>
-                        {node.calls && node.calls.length > 0 && node.calls[0] !== 'N/A' && (
-                          <span style={{ color: '#10B981', fontSize: '10px' }}>
-                            calls {node.calls[0]}
+                        {node.detectionMethod && (
+                          <span style={{ color: node.detectionMethod === 'static' ? '#38BDF8' : '#F59E0B', fontSize: '10px', textTransform: 'uppercase', flexShrink: 0 }}>
+                            {node.detectionMethod}
                           </span>
                         )}
                       </div>
                     </div>
 
-                    {/* Arrow down between nodes */}
-                    {index < nodes.length - 1 && (
+                    {index < steps.length - 1 && (
                       <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '24px' }}>
                         <div style={{ width: '2px', height: '14px', backgroundColor: 'rgba(232,210,181,0.3)' }} />
                         <ArrowDown size={14} color="#E8D2B5" style={{ margin: '-2px 0 0 -6px' }} />
@@ -774,19 +588,17 @@ export default function CodeFlow() {
             </div>
           </div>
 
-          {/* Right Column: Deep Node Inspector & Actual Code Viewer */}
+          {/* Right Column: Deep Node Inspector & Real File Snippet */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <div style={{ ...cardStyle, padding: '28px', border: '1px solid rgba(232,210,181,0.3)' }}>
-              
-              {/* Node Inspector Header */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12, borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: 18, marginBottom: 20 }}>
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
                     <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', textTransform: 'uppercase', padding: '2px 8px', borderRadius: '4px', backgroundColor: '#590907', color: '#E8D2B5', fontWeight: 600 }}>
-                      Step {selectedNode.stepNumber} of {nodes.length}
+                      Step {selectedNode.stepNumber} of {steps.length}
                     </span>
                     <span style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {selectedNode.category}
+                      {selectedNode.type} {selectedNode.language ? `• ${selectedNode.language}` : ''}
                     </span>
                   </div>
                   <h2 style={{ fontFamily: 'var(--font-serif)', fontSize: '24px', color: 'var(--text)', margin: '0 0 4px 0' }}>
@@ -798,100 +610,99 @@ export default function CodeFlow() {
                   </div>
                 </div>
 
-                <button
-                  onClick={() => handleCopySnippet(selectedNode.codeSnippet)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '6px 12px',
-                    borderRadius: '6px',
-                    background: 'rgba(255,255,255,0.05)',
-                    border: '1px solid var(--border)',
-                    color: 'var(--text)',
-                    fontFamily: 'var(--font-tech)',
-                    fontSize: '11px',
-                    cursor: 'pointer'
-                  }}
-                >
-                  {copiedSnippet ? <Check size={12} color="#10B981" /> : <Copy size={12} />}
-                  {copiedSnippet ? 'Copied' : 'Copy Code'}
-                </button>
+                {selectedNode.codeSnippet && (
+                  <button
+                    onClick={() => handleCopySnippet(selectedNode.codeSnippet)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '6px 12px',
+                      borderRadius: '6px',
+                      background: 'rgba(255,255,255,0.05)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--text)',
+                      fontFamily: 'var(--font-tech)',
+                      fontSize: '11px',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {copiedSnippet ? <Check size={12} color="#10B981" /> : <Copy size={12} />}
+                    {copiedSnippet ? 'Copied' : 'Copy Code'}
+                  </button>
+                )}
               </div>
 
-              {/* Summary Description */}
               <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: '#d4d4d8', lineHeight: 1.6, marginBottom: 20 }}>
-                {selectedNode.summary}
+                {selectedNode.evidence ? `Evidence: ${selectedNode.evidence}` : selectedNode.summary}
               </p>
 
-              {/* ── Metadata Grid (Parameters, Caller, Callees, Endpoints) ── */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14, marginBottom: 22 }}>
-                
-                {/* Parameters */}
                 <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.06)' }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
                     Parameters
                   </span>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#34d399' }}>
-                    {selectedNode.params?.length ? selectedNode.params.join(', ') : 'None / Event'}
+                    {selectedNode.params?.length ? selectedNode.params.join(', ') : 'None declared'}
                   </div>
                 </div>
 
-                {/* Related API Endpoint */}
                 <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.06)' }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
-                    Related API Endpoint
+                    Related API Route
                   </span>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#A855F7', fontWeight: 600 }}>
                     {selectedNode.apiEndpoint || 'N/A'}
                   </div>
                 </div>
 
-                {/* Functions it calls (Callees) */}
                 <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.06)' }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
-                    Functions Called (Callees)
+                    Outgoing Relationships
                   </span>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#38BDF8' }}>
-                    {selectedNode.calls?.length ? selectedNode.calls.join(', ') : 'Leaf Execution'}
+                    {selectedNode.calls?.length ? selectedNode.calls.join(', ') : 'None detected'}
                   </div>
                 </div>
 
-                {/* Functions that call it (Callers) */}
                 <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.06)' }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: 'var(--text-muted)', textTransform: 'uppercase', display: 'block', marginBottom: 4 }}>
-                    Called By (Caller)
+                    Incoming Callers
                   </span>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#E8D2B5' }}>
-                    {selectedNode.calledBy?.length ? selectedNode.calledBy.join(', ') : 'Root Action'}
+                    {selectedNode.calledBy?.length ? selectedNode.calledBy.join(', ') : 'Entry / Root'}
                   </div>
                 </div>
               </div>
 
-              {/* ── Conditional Branches & Error Paths ── */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 22 }}>
                 <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)' }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#F59E0B', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: 4, marginBottom: 6 }}>
-                    <Filter size={11} /> Conditional Branches
+                    <Filter size={11} /> Conditional Branches (AST)
                   </span>
-                  <ul style={{ margin: 0, paddingLeft: 16, fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#d4d4d8', lineHeight: 1.6 }}>
-                    {selectedNode.branchConditions?.map((cond, cIdx) => (
-                      <li key={cIdx}>{cond}</li>
-                    ))}
-                  </ul>
+                  {selectedNode.branchConditions?.length ? (
+                    <ul style={{ margin: 0, paddingLeft: 16, fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#d4d4d8', lineHeight: 1.6 }}>
+                      {selectedNode.branchConditions.map((cond, cIdx) => (
+                        <li key={cIdx}>{cond}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
+                      No conditional branches detected in this symbol.
+                    </span>
+                  )}
                 </div>
 
                 <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(239,68,68,0.06)', border: '1px solid rgba(239,68,68,0.2)' }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#EF4444', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: 4, marginBottom: 6 }}>
-                    <AlertTriangle size={11} /> Error-Handling Paths
+                    <AlertTriangle size={11} /> Error Handling (AST)
                   </span>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#d4d4d8', lineHeight: 1.5 }}>
-                    {selectedNode.errorHandling || 'Unhandled exceptions escalate to global 500 handler.'}
+                    {selectedNode.errorHandling}
                   </div>
                 </div>
               </div>
 
-              {/* ── Actual Source Code Viewer (Requested: clicking opens actual code at location) ── */}
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                   <span style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -902,41 +713,26 @@ export default function CodeFlow() {
                   </span>
                 </div>
 
-                <div
-                  style={{
-                    borderRadius: '10px',
-                    backgroundColor: '#070908',
-                    border: '1px solid rgba(255,255,255,0.12)',
-                    overflow: 'hidden'
-                  }}
-                >
-                  <div style={{ padding: '8px 14px', backgroundColor: 'rgba(255,255,255,0.03)', borderBottom: '1px solid rgba(255,255,255,0.06)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {selectedNode.filePath}
-                    </span>
-                    <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#E8D2B5', background: 'rgba(89,9,7,0.5)', padding: '2px 6px', borderRadius: '4px' }}>
-                      AST Target
-                    </span>
-                  </div>
-
+                <div style={{ borderRadius: '10px', backgroundColor: '#070908', border: '1px solid rgba(255,255,255,0.12)', overflow: 'hidden' }}>
                   <pre style={{ margin: 0, padding: '16px', fontFamily: 'var(--font-mono)', fontSize: '12px', lineHeight: '1.65', color: '#e4e4e7', overflowX: 'auto' }}>
                     <code>
-                      {selectedNode.codeSnippet.split('\n').map((codeLine, idx) => {
-                        const currentLineNum = selectedNode.line + idx
-                        const isMainDeclaration = idx === 0
+                      {(selectedNode.codeSnippet || '// Source snippet unavailable').split('\n').map((codeLine, idx) => {
+                        const startOffset = Math.max(1, selectedNode.line - 4)
+                        const currentLineNum = startOffset + idx
+                        const isTargetLine = currentLineNum === selectedNode.line
                         return (
                           <div
                             key={idx}
                             style={{
-                              backgroundColor: isMainDeclaration ? 'rgba(89,9,7,0.35)' : 'transparent',
+                              backgroundColor: isTargetLine ? 'rgba(89,9,7,0.35)' : 'transparent',
                               display: 'flex',
                               gap: 12
                             }}
                           >
-                            <span style={{ color: '#52525b', width: 28, userSelect: 'none', textAlign: 'right' }}>
+                            <span style={{ color: '#52525b', width: 32, userSelect: 'none', textAlign: 'right' }}>
                               {currentLineNum}
                             </span>
-                            <span style={{ color: isMainDeclaration ? '#E8D2B5' : '#d4d4d8' }}>
+                            <span style={{ color: isTargetLine ? '#E8D2B5' : '#d4d4d8' }}>
                               {codeLine}
                             </span>
                           </div>
@@ -951,107 +747,142 @@ export default function CodeFlow() {
         </div>
       )}
 
-      {/* ═════════════════════════════════════════════════════════════════════ */}
-      {/* ── TAB 2: FUNCTION CALL HIERARCHY (AST Map) ── */}
-      {/* ═════════════════════════════════════════════════════════════════════ */}
-      {activeTab === 'call-hierarchy' && currentOperation && (
-        <div style={{ ...cardStyle, padding: '28px' }}>
-          <div style={{ marginBottom: 24 }}>
-            <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '20px', color: 'var(--text)', margin: '0 0 6px 0' }}>
-              Function-to-Function Call Hierarchy Tree
-            </h3>
-            <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
-              Shows parent-to-child function invocation paths extracted through AST traversal.
-            </p>
+      {/* ── TAB 2: ALL DETECTED RELATIONSHIPS, UNRESOLVED & DIAGNOSTICS ── */}
+      {activeTab === 'call-hierarchy' && graphData && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+          <div style={{ ...cardStyle, padding: '24px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 18 }}>
+              <div>
+                <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '20px', color: 'var(--text)', margin: '0 0 4px 0' }}>
+                  Extracted Code Relationships ({filteredEdges.length})
+                </h3>
+                <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
+                  Every edge below is backed by parsed imports, calls, routes, handlers, or database operations in {graphData.repositoryName}.
+                </p>
+              </div>
+              <select
+                value={relationshipFilter}
+                onChange={(e) => setRelationshipFilter(e.target.value)}
+                style={{ padding: '8px 12px', borderRadius: 8, background: '#141817', border: '1px solid var(--border)', color: 'var(--text)', fontFamily: 'var(--font-tech)', fontSize: '12px' }}
+              >
+                <option value="all">All Relationship Types ({edges.length})</option>
+                {relationshipTypes.map((rt) => (
+                  <option key={rt} value={rt}>{rt}</option>
+                ))}
+              </select>
+            </div>
+
+            {filteredEdges.length === 0 ? (
+              <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontFamily: 'var(--font-sans)', fontSize: '13px' }}>
+                No resolved edges detected for this filter.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 460, overflowY: 'auto' }}>
+                {filteredEdges.slice(0, 200).map((e) => {
+                  const src = nodesMap.get(e.source)
+                  const tgt = nodesMap.get(e.target)
+                  return (
+                    <div
+                      key={e.id}
+                      style={{
+                        padding: '12px 16px',
+                        borderRadius: '10px',
+                        background: 'rgba(255,255,255,0.02)',
+                        border: '1px solid rgba(255,255,255,0.06)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 12
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
+                        <span style={{ color: '#E8D2B5', fontWeight: 600 }}>{src?.name || e.source}</span>
+                        <span style={{ color: 'var(--text-dim)', fontSize: '11px' }}>({e.sourceFile}:{e.sourceLine})</span>
+                        <span style={{ padding: '2px 8px', borderRadius: 4, background: 'rgba(16,185,129,0.12)', color: '#10B981', fontSize: '10px', fontFamily: 'var(--font-tech)', textTransform: 'uppercase' }}>
+                          {e.relationshipType}
+                        </span>
+                        <span style={{ color: '#38BDF8', fontWeight: 600 }}>{tgt?.name || e.target}</span>
+                        {tgt?.filePath && <span style={{ color: 'var(--text-dim)', fontSize: '11px' }}>({tgt.filePath}:{tgt.line})</span>}
+                      </div>
+                      <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: e.detectionMethod === 'static' ? '#38BDF8' : '#F59E0B', textTransform: 'uppercase' }}>
+                        {e.detectionMethod}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {nodes.map((node, idx) => (
-              <div
-                key={node.id}
-                style={{
-                  padding: '16px 20px',
-                  borderRadius: '12px',
-                  background: 'rgba(255,255,255,0.02)',
-                  border: '1px solid rgba(255,255,255,0.06)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 16
-                }}
-              >
-                <div style={{ width: 32, height: 32, borderRadius: '50%', background: '#590907', color: '#E8D2B5', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--font-mono)', fontSize: '12px', fontWeight: 700 }}>
-                  {idx + 1}
+          {/* Unresolved Relationships & Parse Errors */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 20 }}>
+            <div style={{ ...cardStyle, padding: '24px' }}>
+              <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '18px', color: '#F59E0B', margin: '0 0 6px 0' }}>
+                Unresolved Relationships ({unresolvedList.length})
+              </h3>
+              <p style={{ fontFamily: 'var(--font-sans)', fontSize: '12px', color: 'var(--text-muted)', marginBottom: 14 }}>
+                Dynamic imports, unmapped API calls, or dynamic dispatch expressions that were NOT fabricated into fake edges.
+              </p>
+              {unresolvedList.length === 0 ? (
+                <p style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--text-dim)' }}>No unresolved relationships recorded.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto' }}>
+                  {unresolvedList.slice(0, 100).map((u, i) => (
+                    <div key={i} style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                      <div style={{ color: '#FCD34D', fontWeight: 600 }}>{u.filePath}:{u.line} · {u.targetExpression}</div>
+                      <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>{u.reason}</div>
+                    </div>
+                  ))}
                 </div>
+              )}
+            </div>
 
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
-                    <span style={{ fontFamily: 'var(--font-serif)', fontSize: '16px', color: '#E8D2B5', fontWeight: 600 }}>
-                      {node.name}
-                    </span>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
-                      in {node.filePath}:{node.line}
-                    </span>
+            <div style={{ ...cardStyle, padding: '24px' }}>
+              <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '18px', color: 'var(--text)', margin: '0 0 6px 0' }}>
+                Parse Errors ({parseErrors.length}) & Unsupported Files ({unsupportedFiles.length})
+              </h3>
+              <p style={{ fontFamily: 'var(--font-sans)', fontSize: '12px', color: 'var(--text-muted)', marginBottom: 14 }}>
+                Files that failed syntax parsing or use formats outside static call-graph extraction.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto' }}>
+                {parseErrors.map((pe, i) => (
+                  <div key={`pe-${i}`} style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.25)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                    <div style={{ color: '#F87171', fontWeight: 600 }}>{pe.filePath}:{pe.line} ({pe.language})</div>
+                    <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>{pe.message}</div>
                   </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-                    <span style={{ color: 'var(--text-muted)' }}>Calls &rarr;</span>
-                    <span style={{ color: '#34d399', background: 'rgba(16,185,129,0.1)', padding: '2px 8px', borderRadius: '4px' }}>
-                      {node.calls.join(', ')}
-                    </span>
-                    <span style={{ color: 'var(--text-muted)', marginLeft: 16 }}>Invoked By &larr;</span>
-                    <span style={{ color: '#38BDF8', background: 'rgba(56,189,248,0.1)', padding: '2px 8px', borderRadius: '4px' }}>
-                      {node.calledBy.join(', ')}
-                    </span>
+                ))}
+                {unsupportedFiles.slice(0, 40).map((uf, i) => (
+                  <div key={`uf-${i}`} style={{ padding: '8px 12px', borderRadius: 8, background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                    <span style={{ color: 'var(--text)' }}>{uf.path}</span>
+                    <span style={{ color: 'var(--text-dim)' }}> — {uf.language}: {uf.reason}</span>
                   </div>
-                </div>
-
-                <button
-                  onClick={() => {
-                    setSelectedNode(node)
-                    setActiveTab('flowchart')
-                  }}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    padding: '6px 12px',
-                    borderRadius: '6px',
-                    background: 'rgba(255,255,255,0.05)',
-                    border: '1px solid var(--border)',
-                    color: 'var(--text)',
-                    fontFamily: 'var(--font-tech)',
-                    fontSize: '11px',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <Eye size={12} /> Inspect
-                </button>
+                ))}
+                {parseErrors.length === 0 && unsupportedFiles.length === 0 && (
+                  <p style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--text-dim)' }}>All discovered files parsed cleanly.</p>
+                )}
               </div>
-            ))}
+            </div>
           </div>
         </div>
       )}
 
-      {/* ═════════════════════════════════════════════════════════════════════ */}
-      {/* ── TAB 3: LIVE BABEL AST FILE ANALYZER (Demonstration for Professor) ── */}
-      {/* ═════════════════════════════════════════════════════════════════════ */}
+      {/* ── TAB 3: LIVE AST FILE ANALYZER ── */}
       {activeTab === 'ast-analyzer' && (
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
-          
-          {/* Left: Source Code Input */}
           <div style={{ ...cardStyle, padding: '24px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
               <div>
                 <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '18px', color: 'var(--text)', margin: '0 0 2px 0' }}>
-                  Live Code Input (JS / TSX)
+                  Repository Source File / Code Input
                 </h3>
                 <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
-                  Paste source code to extract AST function signatures and call graphs live
+                  Select a real file from {selectedRepo?.name || 'the repository'} or paste code to parse
                 </span>
               </div>
               <button
                 onClick={handleRunLiveASTAnalysis}
-                disabled={analyzeASTMutation.isPending}
+                disabled={analyzeASTMutation.isPending || !customCodeInput.trim()}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -1064,18 +895,45 @@ export default function CodeFlow() {
                   fontFamily: 'var(--font-tech)',
                   fontSize: '12px',
                   fontWeight: 600,
-                  cursor: 'pointer',
-                  boxShadow: '0 4px 12px rgba(89,9,7,0.4)'
+                  cursor: customCodeInput.trim() ? 'pointer' : 'not-allowed'
                 }}
               >
                 <Play size={12} fill="#E8D2B5" />
-                {analyzeASTMutation.isPending ? 'Parsing AST...' : 'Parse with Babel AST'}
+                {analyzeASTMutation.isPending ? 'Parsing AST...' : 'Parse AST'}
               </button>
             </div>
+
+            {parsedFiles.length > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <select
+                  value={selectedAstFile}
+                  onChange={(e) => handleLoadRepoFile(e.target.value)}
+                  disabled={loadingFileCode}
+                  style={{
+                    width: '100%',
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    background: '#141817',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text)',
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '12px'
+                  }}
+                >
+                  <option value="">-- Load a source file from {graphData?.repositoryName} --</option>
+                  {parsedFiles.map((f) => (
+                    <option key={f.path} value={f.path}>
+                      {f.path} ({f.language} · {f.linesCount} lines)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <textarea
               value={customCodeInput}
               onChange={(e) => setCustomCodeInput(e.target.value)}
+              placeholder="Select a file from the repository dropdown above, or paste source code here to parse its AST..."
               rows={18}
               style={{
                 width: '100%',
@@ -1092,55 +950,99 @@ export default function CodeFlow() {
             />
           </div>
 
-          {/* Right: AST Extraction Results */}
           <div style={{ ...cardStyle, padding: '24px' }}>
             <div style={{ marginBottom: 16 }}>
               <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '18px', color: 'var(--text)', margin: '0 0 2px 0' }}>
                 Extracted AST Metadata
               </h3>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#10B981' }}>
-                Parser: @babel/parser • Visitors: @babel/traverse
+                {astAnalysisResult?.parser ? `Parser: ${astAnalysisResult.parser} (${astAnalysisResult.language})` : 'Language-aware AST extractor'}
               </span>
             </div>
 
             {astAnalysisResult ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', color: '#E8D2B5' }}>
-                  FOUND {astAnalysisResult.functions?.length || 0} FUNCTIONS, {astAnalysisResult.calls?.length || 0} CALLS, {astAnalysisResult.imports?.length || 0} IMPORTS
+              astAnalysisResult.error ? (
+                <div style={{ padding: 16, borderRadius: 8, background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', color: '#F87171', fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
+                  Parse Error: {astAnalysisResult.error}
                 </div>
-
-                {astAnalysisResult.functions?.map((fn: any, fIdx: number) => (
-                  <div
-                    key={fIdx}
-                    style={{
-                      padding: '12px 14px',
-                      borderRadius: '8px',
-                      background: 'rgba(255,255,255,0.02)',
-                      border: '1px solid rgba(255,255,255,0.08)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: '13px', fontWeight: 700, color: '#34d399' }}>
-                        {fn.name}({fn.params?.join(', ') || ''})
-                      </span>
-                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-muted)' }}>
-                        Lines {fn.startLine} - {fn.endLine}
-                      </span>
-                    </div>
-
-                    {fn.callees && fn.callees.length > 0 && (
-                      <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#38BDF8' }}>
-                        Invokes: {fn.callees.join(', ')}
-                      </div>
-                    )}
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: 480, overflowY: 'auto' }}>
+                  <div style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', color: '#E8D2B5' }}>
+                    FOUND {astAnalysisResult.functions?.length || 0} FUNCTIONS, {astAnalysisResult.calls?.length || 0} CALLS, {astAnalysisResult.imports?.length || 0} IMPORTS, {astAnalysisResult.routes?.length || 0} ROUTES, {astAnalysisResult.exports?.length || 0} EXPORTS
                   </div>
-                ))}
-              </div>
+
+                  {astAnalysisResult.routes?.length > 0 && (
+                    <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(168,85,247,0.08)', border: '1px solid rgba(168,85,247,0.25)' }}>
+                      <div style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#A855F7', textTransform: 'uppercase', marginBottom: 6 }}>
+                        Detected Routes ({astAnalysisResult.routes.length})
+                      </div>
+                      {astAnalysisResult.routes.map((rt: any, rIdx: number) => (
+                        <div key={rIdx} style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#e9d5ff' }}>
+                          {rt.method} {rt.rawPath} (L{rt.line}){rt.handlerNames?.length ? ` → ${rt.handlerNames.join(', ')}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {astAnalysisResult.imports?.length > 0 && (
+                    <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(56,189,248,0.06)', border: '1px solid rgba(56,189,248,0.2)' }}>
+                      <div style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#38BDF8', textTransform: 'uppercase', marginBottom: 6 }}>
+                        Imports ({astAnalysisResult.imports.length})
+                      </div>
+                      {astAnalysisResult.imports.slice(0, 20).map((imp: any, iIdx: number) => (
+                        <div key={iIdx} style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#bae6fd' }}>
+                          L{imp.line}: {imp.source}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {astAnalysisResult.unresolved?.length > 0 && (
+                    <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.25)' }}>
+                      <div style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#F59E0B', textTransform: 'uppercase', marginBottom: 6 }}>
+                        Unresolved / Dynamic ({astAnalysisResult.unresolved.length})
+                      </div>
+                      {astAnalysisResult.unresolved.map((u: any, uIdx: number) => (
+                        <div key={uIdx} style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#fde68a' }}>
+                          L{u.line}: {u.targetExpression} — {u.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {astAnalysisResult.functions?.map((fn: any, fIdx: number) => (
+                    <div
+                      key={fIdx}
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: '8px',
+                        background: 'rgba(255,255,255,0.02)',
+                        border: '1px solid rgba(255,255,255,0.08)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: '13px', fontWeight: 700, color: '#34d399' }}>
+                          {fn.name}({fn.params?.join(', ') || ''})
+                        </span>
+                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-muted)' }}>
+                          Lines {fn.startLine} - {fn.endLine}
+                        </span>
+                      </div>
+
+                      {fn.callees && fn.callees.length > 0 && (
+                        <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#38BDF8' }}>
+                          Invokes: {fn.callees.join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )
             ) : (
               <div style={{ textAlign: 'center', padding: '64px 20px', color: 'var(--text-muted)' }}>
-                <Code2 size={36} style={{ margin: '0 auto 12px', opacity: 0.4 }} />
+                <GitBranch size={36} style={{ margin: '0 auto 12px', opacity: 0.4 }} />
                 <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', margin: 0 }}>
-                  Click <strong>"Parse with Babel AST"</strong> above to extract real syntax trees, function declarations, line anchors, and callers.
+                  Select a repository file or paste source code and click <strong>&quot;Parse AST&quot;</strong> to extract real syntax metadata.
                 </p>
               </div>
             )}

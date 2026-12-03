@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url'
 import { execSync } from 'child_process'
 import { runComprehensiveScan, isVendorOrBuildPath } from './securityScanner.js'
 import { detectRepositoryLanguages } from './codeQualityEngine.js'
+import { calculateRepositoryHealth } from './repositoryHealthEngine.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '../..')
@@ -29,47 +30,257 @@ export function parseGitHubRepo(input) {
   return null
 }
 
-export async function ghFetch(path, customToken) {
+export async function ghFetch(path, customToken, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), GH_TIMEOUT_MS)
+  const timer = setTimeout(() => ctrl.abort(), options.timeoutMs || GH_TIMEOUT_MS)
   try {
-    const res = await fetch(`https://api.github.com${path}`, {
-      headers: ghHeaders(customToken),
+    const res = await fetchImpl(`https://api.github.com${path}`, {
+      headers: {
+        ...ghHeaders(customToken),
+        'X-GitHub-Api-Version': '2022-11-28'
+      },
       signal: ctrl.signal
     })
     if (res.status === 401) {
-      const err = new Error("This repository is private. We can't access it.")
+      const err = new Error('GitHub credentials are invalid, missing, or expired. Please reconnect your GitHub account or token.')
       err.status = 401
+      err.code = 'INVALID_GITHUB_TOKEN'
       err.isPrivate = true
       throw err
     }
-    if (res.status === 403) {
+    if (res.status === 403 || res.status === 429) {
       const body = await res.json().catch(() => ({}))
       const msg = body?.message || ''
-      if (msg.toLowerCase().includes('rate limit')) {
-        const err = new Error('GitHub API rate limit reached. Add GITHUB_TOKEN in backend env and retry.')
-        err.status = 403
+      const remaining = res.headers?.get?.('x-ratelimit-remaining')
+      const resetEpoch = res.headers?.get?.('x-ratelimit-reset')
+      if (res.status === 429 || remaining === '0' || msg.toLowerCase().includes('rate limit')) {
+        const resetHint = resetEpoch ? ` Resets at ${new Date(Number(resetEpoch) * 1000).toISOString()}.` : ''
+        const tokenHint = (customToken || process.env.GITHUB_TOKEN)
+          ? 'Your GitHub token rate limit is exhausted.'
+          : 'Unauthenticated GitHub API rate limit reached. Connect a GitHub account or Personal Access Token to continue.'
+        const err = new Error(`${tokenHint}${resetHint}`)
+        err.status = 429
+        err.code = 'RATE_LIMITED'
         err.isRateLimit = true
         throw err
       }
-      const err = new Error("This repository is private. We can't access it.")
+      const err = new Error(msg || "Insufficient permissions to access this repository on GitHub.")
       err.status = 403
+      err.code = 'GITHUB_FORBIDDEN'
       err.isPrivate = true
       throw err
     }
     if (res.status === 404) {
-      const err = new Error("This repository is private. We can't access it.")
+      const err = new Error("Repository not found on GitHub or is private and requires authorized GitHub credentials.")
       err.status = 404
+      err.code = 'REPO_NOT_FOUND_OR_PRIVATE'
       err.isPrivate = true
       throw err
     }
-    if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`)
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      const err = new Error(body?.message || `GitHub API HTTP ${res.status}`)
+      err.status = res.status >= 500 ? 502 : res.status
+      err.code = 'GITHUB_API_ERROR'
+      throw err
+    }
     return await res.json()
   } catch (err) {
-    if (err.name === 'AbortError') throw new Error('GitHub request timed out.')
+    if (err.name === 'AbortError') {
+      const tErr = new Error('GitHub API request timed out.')
+      tErr.status = 504
+      tErr.code = 'TIMEOUT'
+      throw tErr
+    }
+    if (!err.status) {
+      const nErr = new Error(`Network error communicating with GitHub API: ${err.message}`)
+      nErr.status = 502
+      nErr.code = 'NETWORK_ERROR'
+      throw nErr
+    }
     throw err
   } finally {
     clearTimeout(timer)
+  }
+}
+
+function parseNextPageFromLink(linkHeader) {
+  if (!linkHeader || typeof linkHeader !== 'string') return null
+  const parts = linkHeader.split(',')
+  for (const part of parts) {
+    const match = part.match(/<([^>]+)>;\s*rel="next"/)
+    if (match) {
+      try {
+        const u = new URL(match[1])
+        const page = Number(u.searchParams.get('page'))
+        if (Number.isFinite(page) && page > 0) return page
+      } catch {}
+    }
+  }
+  return null
+}
+
+/**
+ * Fetches ALL pull requests for a GitHub repository using REST API pagination.
+ * Never swallows API errors — throws structured errors for auth, permissions, rate limit, or network failures.
+ */
+export async function fetchAllGitHubPullRequests(owner, repo, customToken, options = {}) {
+  if (!owner || !repo) {
+    const err = new Error('Invalid repository metadata: owner and repository name are required to fetch pull requests.')
+    err.status = 400
+    err.code = 'INVALID_REPOSITORY'
+    throw err
+  }
+
+  const cleanRepo = String(repo).replace(/\.git$/i, '').trim()
+  const cleanOwner = String(owner).trim()
+  const fetchImpl = options.fetchImpl || fetch
+  const perPage = Math.min(100, Math.max(1, Number(options.perPage || 100)))
+  const maxPages = Math.min(50, Math.max(1, Number(options.maxPages || 20)))
+
+  const allMapped = []
+  let page = 1
+
+  for (let iter = 0; page && page <= maxPages && iter < maxPages; iter++) {
+    const apiPath = `/repos/${encodeURIComponent(cleanOwner)}/${encodeURIComponent(cleanRepo)}/pulls?state=all&per_page=${perPage}&page=${page}`
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), options.timeoutMs || GH_TIMEOUT_MS)
+
+    let res
+    try {
+      res = await fetchImpl(`https://api.github.com${apiPath}`, {
+        headers: {
+          ...ghHeaders(customToken),
+          'X-GitHub-Api-Version': '2022-11-28'
+        },
+        signal: ctrl.signal
+      })
+    } catch (err) {
+      clearTimeout(timer)
+      if (err.name === 'AbortError') {
+        const tErr = new Error('GitHub Pull Requests request timed out.')
+        tErr.status = 504
+        tErr.code = 'TIMEOUT'
+        throw tErr
+      }
+      const nErr = new Error(`Network error fetching pull requests from GitHub: ${err.message}`)
+      nErr.status = 502
+      nErr.code = 'NETWORK_ERROR'
+      throw nErr
+    } finally {
+      clearTimeout(timer)
+    }
+
+    if (res.status === 401) {
+      const err = new Error('GitHub credentials are invalid or expired. Please reconnect your GitHub account or token.')
+      err.status = 401
+      err.code = 'INVALID_GITHUB_TOKEN'
+      throw err
+    }
+
+    if (res.status === 403 || res.status === 429) {
+      const body = await res.json().catch(() => ({}))
+      const msg = body?.message || ''
+      const remaining = res.headers?.get?.('x-ratelimit-remaining')
+      const resetEpoch = res.headers?.get?.('x-ratelimit-reset')
+      if (res.status === 429 || remaining === '0' || msg.toLowerCase().includes('rate limit')) {
+        const resetHint = resetEpoch ? ` Resets at ${new Date(Number(resetEpoch) * 1000).toISOString()}.` : ''
+        const tokenHint = (customToken || process.env.GITHUB_TOKEN)
+          ? 'Your GitHub token rate limit is exhausted.'
+          : 'Unauthenticated GitHub API rate limit reached. Connect a GitHub account or Personal Access Token.'
+        const err = new Error(`${tokenHint}${resetHint}`)
+        err.status = 429
+        err.code = 'RATE_LIMITED'
+        err.isRateLimit = true
+        throw err
+      }
+      const err = new Error(msg || `Insufficient permissions to read pull requests for ${cleanOwner}/${cleanRepo}.`)
+      err.status = 403
+      err.code = 'GITHUB_FORBIDDEN'
+      throw err
+    }
+
+    if (res.status === 404) {
+      const err = new Error(`Repository "${cleanOwner}/${cleanRepo}" was not found on GitHub or requires GitHub authorization (private repository).`)
+      err.status = 404
+      err.code = 'REPO_NOT_FOUND_OR_PRIVATE'
+      throw err
+    }
+
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      const err = new Error(body?.message || `GitHub API returned HTTP ${res.status} while fetching pull requests.`)
+      err.status = res.status >= 500 ? 502 : res.status
+      err.code = 'GITHUB_API_ERROR'
+      throw err
+    }
+
+    const batch = await res.json()
+    if (!Array.isArray(batch)) {
+      const err = new Error('Unexpected non-array response from GitHub Pull Requests API.')
+      err.status = 502
+      err.code = 'INVALID_GITHUB_RESPONSE'
+      throw err
+    }
+
+    const fullName = `${cleanOwner}/${cleanRepo}`
+    for (const pr of batch) {
+      allMapped.push(mapPR(pr, fullName))
+    }
+
+    const linkHeader = res.headers?.get?.('link') || ''
+    const nextFromLink = parseNextPageFromLink(linkHeader)
+    if (nextFromLink && nextFromLink > page) {
+      page = nextFromLink
+    } else if (batch.length === perPage && !linkHeader) {
+      page += 1
+    } else {
+      page = null
+    }
+  }
+
+  return allMapped
+}
+
+/**
+ * Computes accurate PR metrics without double-counting merged PRs as closed.
+ */
+export function computePullRequestMetrics(pulls = []) {
+  const list = Array.isArray(pulls) ? pulls : []
+  let open = 0
+  let merged = 0
+  let closed = 0
+  let drafts = 0
+  let aiFixCount = 0
+  const authors = new Set()
+
+  for (const pr of list) {
+    const isMerged = Boolean(pr.merged || pr.mergedAt || pr.status === 'merged')
+    if (isMerged) {
+      merged++
+    } else if (pr.status === 'open' || pr.state === 'open') {
+      open++
+    } else if (pr.status === 'closed' || pr.state === 'closed') {
+      closed++
+    }
+    if (pr.draft) drafts++
+    if (pr.aiFix) aiFixCount++
+    if (pr.author) authors.add(pr.author)
+  }
+
+  const total = list.length
+  const mergeRate = total > 0 ? Math.round((merged / total) * 100) : 0
+
+  return {
+    total,
+    open,
+    merged,
+    closed,
+    drafts,
+    aiFixCount,
+    mergeRate,
+    contributorsCount: authors.size
   }
 }
 
@@ -139,18 +350,25 @@ export function mapIssue(issue, repoFullName) {
 }
 
 export function mapPR(pr, repoFullName) {
-  let status = pr.state
-  if (pr.merged_at) status = 'merged'
+  const isMerged = Boolean(pr.merged_at)
+  const status = isMerged ? 'merged' : (pr.state || 'open')
   return {
     id: pr.id,
     number: pr.number,
     title: pr.title,
+    description: pr.body || '',
     repo: repoFullName,
     author: pr.user?.login || 'unknown',
     status,
+    state: pr.state || (isMerged ? 'closed' : 'open'),
+    merged: isMerged,
     comments: pr.comments || 0,
     createdAt: timeAgo(pr.created_at),
     createdAtRaw: pr.created_at,
+    updatedAt: timeAgo(pr.updated_at || pr.created_at),
+    updatedAtRaw: pr.updated_at || pr.created_at,
+    mergedAt: pr.merged_at || null,
+    closedAt: pr.closed_at || null,
     htmlUrl: pr.html_url,
     draft: !!pr.draft,
     head: pr.head?.ref || null,
@@ -376,32 +594,205 @@ export async function fetchRepoBundle(owner, repo, customToken) {
   return { meta, issues, pulls, commits, rateLimited }
 }
 
+export async function ghFetchAllPages(apiPath, customToken, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch
+  const maxPages = Math.min(25, Math.max(1, Number(options.maxPages || 10)))
+  const perPage = Math.min(100, Math.max(1, Number(options.perPage || 100)))
+  const sep = apiPath.includes('?') ? '&' : '?'
+  const combined = []
+  let page = 1
+
+  for (let iter = 0; page && page <= maxPages && iter < maxPages; iter++) {
+    const pagedPath = `${apiPath}${sep}per_page=${perPage}&page=${page}`
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), options.timeoutMs || GH_TIMEOUT_MS)
+    let res
+    try {
+      res = await fetchImpl(`https://api.github.com${pagedPath}`, {
+        headers: {
+          ...ghHeaders(customToken),
+          'X-GitHub-Api-Version': '2022-11-28'
+        },
+        signal: ctrl.signal
+      })
+    } catch (err) {
+      clearTimeout(timer)
+      if (err.name === 'AbortError') {
+        const tErr = new Error('GitHub API request timed out.')
+        tErr.status = 504
+        tErr.code = 'TIMEOUT'
+        throw tErr
+      }
+      const nErr = new Error(`Network error communicating with GitHub API: ${err.message}`)
+      nErr.status = 502
+      nErr.code = 'NETWORK_ERROR'
+      throw nErr
+    } finally {
+      clearTimeout(timer)
+    }
+
+    if (res.status === 401) {
+      const err = new Error('GitHub credentials are invalid, missing, or expired. Please reconnect your GitHub account or token.')
+      err.status = 401
+      err.code = 'INVALID_GITHUB_TOKEN'
+      throw err
+    }
+    if (res.status === 403 || res.status === 429) {
+      const body = await res.json().catch(() => ({}))
+      const msg = body?.message || ''
+      const remaining = res.headers?.get?.('x-ratelimit-remaining')
+      const resetEpoch = res.headers?.get?.('x-ratelimit-reset')
+      if (res.status === 429 || remaining === '0' || msg.toLowerCase().includes('rate limit')) {
+        const resetHint = resetEpoch ? ` Resets at ${new Date(Number(resetEpoch) * 1000).toISOString()}.` : ''
+        const tokenHint = (customToken || process.env.GITHUB_TOKEN)
+          ? 'Your GitHub token rate limit is exhausted.'
+          : 'Unauthenticated GitHub API rate limit reached. Connect a GitHub account or Personal Access Token.'
+        const err = new Error(`${tokenHint}${resetHint}`)
+        err.status = 429
+        err.code = 'RATE_LIMITED'
+        err.isRateLimit = true
+        throw err
+      }
+      const err = new Error(msg || 'Insufficient permissions to access repository data on GitHub.')
+      err.status = 403
+      err.code = 'GITHUB_FORBIDDEN'
+      throw err
+    }
+    if (res.status === 404) {
+      const err = new Error('Repository not found on GitHub or requires authorization.')
+      err.status = 404
+      err.code = 'REPO_NOT_FOUND_OR_PRIVATE'
+      throw err
+    }
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      const err = new Error(body?.message || `GitHub API HTTP ${res.status}`)
+      err.status = res.status >= 500 ? 502 : res.status
+      err.code = 'GITHUB_API_ERROR'
+      throw err
+    }
+
+    const batch = await res.json()
+    if (!Array.isArray(batch)) break
+    combined.push(...batch)
+
+    const linkHeader = res.headers?.get?.('link') || ''
+    const nextPage = parseNextPageFromLink(linkHeader)
+    if (nextPage && nextPage > page) page = nextPage
+    else if (batch.length === perPage && !linkHeader) page += 1
+    else page = null
+  }
+
+  return combined
+}
+
 function hasLabel(issue, re) {
   return (issue.labels || []).some((l) => re.test(l.name || ''))
 }
 
-export async function buildAnalysis(owner, name, storedRepo, customToken) {
-  const token = customToken || storedRepo?.githubToken
+export async function buildAnalysis(owner, name, storedRepo, customToken, options = {}) {
+  const token = customToken || storedRepo?.githubToken || null
   const defaultBranch = storedRepo?.defaultBranch || 'main'
+  const fetchImpl = options.fetchImpl || fetch
+  const latestScan = options.latestScan || null
+  const prRecords = Array.isArray(options.prRecords) ? options.prRecords : []
+  const now = options.nowMs || Date.now()
+  const since30dIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString()
 
-  const [issues, pulls, repoData, commits, contributors, languages, releases, branches, treeData] = await Promise.all([
-    ghFetch(`/repos/${owner}/${name}/issues?state=all&per_page=100`, token).catch(() => []),
-    ghFetch(`/repos/${owner}/${name}/pulls?state=all&per_page=100`, token).catch(() => []),
-    ghFetch(`/repos/${owner}/${name}`, token).catch(() => null),
-    ghFetch(`/repos/${owner}/${name}/commits?per_page=100`, token).catch(() => []),
-    ghFetch(`/repos/${owner}/${name}/contributors?per_page=20`, token).catch(() => []),
-    ghFetch(`/repos/${owner}/${name}/languages`, token).catch(() => ({})),
-    ghFetch(`/repos/${owner}/${name}/releases?per_page=10`, token).catch(() => []),
-    ghFetch(`/repos/${owner}/${name}/branches?per_page=50`, token).catch(() => []),
-    ghFetch(`/repos/${owner}/${name}/git/trees/${defaultBranch}?recursive=1`, token).catch(() => null)
-  ])
+  const apiErrors = {}
+  const recordErr = (key, err) => {
+    apiErrors[key] = {
+      status: err?.status || 502,
+      code: err?.code || 'GITHUB_API_ERROR',
+      message: err?.message || `Failed to fetch ${key} from GitHub`
+    }
+  }
+
+  const isGitHubRepo = Boolean(owner && name && storedRepo?.source !== 'custom' && owner !== 'studio')
+
+  let issues = null
+  let pulls = null
+  let repoData = null
+  let commitsRecent = null
+  let commits30dRaw = null
+  let contributors = []
+  let languages = {}
+  let releases = null
+  let branches = []
+  let treeData = null
+
+  if (isGitHubRepo) {
+    const [
+      issuesRes,
+      pullsRes,
+      repoRes,
+      commitsRecentRes,
+      commits30dRes,
+      contributorsRes,
+      languagesRes,
+      releasesRes,
+      branchesRes,
+      treeRes
+    ] = await Promise.allSettled([
+      ghFetchAllPages(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/issues?state=all`, token, { fetchImpl, maxPages: 5 }),
+      ghFetchAllPages(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls?state=all`, token, { fetchImpl, maxPages: 10 }),
+      ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, token, { fetchImpl }),
+      ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/commits?per_page=100`, token, { fetchImpl }),
+      ghFetchAllPages(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/commits?since=${encodeURIComponent(since30dIso)}`, token, { fetchImpl, maxPages: 10 }),
+      ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/contributors?per_page=20`, token, { fetchImpl }),
+      ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/languages`, token, { fetchImpl }),
+      ghFetchAllPages(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/releases`, token, { fetchImpl, maxPages: 3 }),
+      ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/branches?per_page=50`, token, { fetchImpl }),
+      ghFetch(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`, token, { fetchImpl })
+    ])
+
+    if (issuesRes.status === 'fulfilled') issues = issuesRes.value
+    else recordErr('issues', issuesRes.reason)
+
+    if (pullsRes.status === 'fulfilled') pulls = pullsRes.value
+    else recordErr('pulls', pullsRes.reason)
+
+    if (repoRes.status === 'fulfilled') repoData = repoRes.value
+    else recordErr('repository', repoRes.reason)
+
+    if (commitsRecentRes.status === 'fulfilled') commitsRecent = commitsRecentRes.value
+    else recordErr('commits', commitsRecentRes.reason)
+
+    if (commits30dRes.status === 'fulfilled') commits30dRaw = commits30dRes.value
+    else if (!apiErrors.commits) recordErr('commits30d', commits30dRes.reason)
+
+    if (contributorsRes.status === 'fulfilled' && Array.isArray(contributorsRes.value)) contributors = contributorsRes.value
+    if (languagesRes.status === 'fulfilled' && languagesRes.value && typeof languagesRes.value === 'object') languages = languagesRes.value
+
+    if (releasesRes.status === 'fulfilled') releases = releasesRes.value
+    else recordErr('releases', releasesRes.reason)
+
+    if (branchesRes.status === 'fulfilled' && Array.isArray(branchesRes.value)) branches = branchesRes.value
+    if (treeRes.status === 'fulfilled') treeData = treeRes.value
+  }
+
+  // Never silently convert total GitHub failure into fake zeros when no persisted scan exists
+  const allPrimaryGitHubFailed = isGitHubRepo &&
+    repoData === null &&
+    issues === null &&
+    pulls === null &&
+    commitsRecent === null
+
+  if (allPrimaryGitHubFailed && !latestScan) {
+    const primaryErr = apiErrors.repository || apiErrors.pulls || apiErrors.issues || apiErrors.commits
+    const err = new Error(primaryErr?.message || `Unable to retrieve repository metrics from GitHub for ${owner}/${name}.`)
+    err.status = primaryErr?.status || 502
+    err.code = primaryErr?.code || 'GITHUB_API_ERROR'
+    err.apiErrors = apiErrors
+    throw err
+  }
 
   const resolvedBranch = repoData?.default_branch || defaultBranch
   const allBlobs = (treeData?.tree || []).filter((i) => i.type === 'blob')
 
-  // Execute deep intelligence SAST and manifest scan
+  // Execute SAST/manifest scan via GitHub tree blobs ONLY if no recent completed Code Quality scan is available
   let scanResult = null
-  if (allBlobs.length > 0) {
+  if (allBlobs.length > 0 && !latestScan) {
     try {
       scanResult = await runComprehensiveScan({
         owner,
@@ -411,7 +802,7 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
         allBlobs,
         fetchFileContent: async (p) => {
           try {
-            const fileData = await ghFetch(`/repos/${owner}/${name}/contents/${p}`, token)
+            const fileData = await ghFetch(`/repos/${owner}/${name}/contents/${p}`, token, { fetchImpl })
             if (fileData?.content) {
               return Buffer.from(fileData.content, 'base64').toString('utf8')
             }
@@ -419,7 +810,7 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
           return null
         },
         languagesRaw: languages,
-        commits,
+        commits: Array.isArray(commitsRecent) ? commitsRecent : [],
         repoMeta: repoData || {}
       })
     } catch (e) {
@@ -427,42 +818,64 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
     }
   }
 
-  const now = Date.now()
-  const openIssues = issues.filter((i) => i.state === 'open' && !i.pull_request)
-  const closedIssues = issues.filter((i) => i.state === 'closed' && !i.pull_request)
+  const staleCutoff = 90 * 24 * 60 * 60 * 1000
+  const oldBugCutoff = 180 * 24 * 60 * 60 * 1000
+
+  // ── Issues (exclude PRs strictly) ──
+  const issuesAvailable = Array.isArray(issues)
+  const realIssues = issuesAvailable ? issues.filter((i) => !i.pull_request) : []
+  const openIssues = realIssues.filter((i) => i.state === 'open')
+  const closedIssues = realIssues.filter((i) => i.state === 'closed')
   const bugIssues = openIssues.filter((i) => hasLabel(i, /bug|error|fix|crash|broken|regression|defect/i))
   const rawSecurityIssues = openIssues.filter((i) => hasLabel(i, /security|vulnerability|cve|exploit|xss|injection/i))
   const perfIssues = openIssues.filter((i) => hasLabel(i, /performance|slow|memory|leak|timeout|bottleneck/i))
   const featureIssues = openIssues.filter((i) => hasLabel(i, /feature|enhancement|request|improvement/i))
   const docIssues = openIssues.filter((i) => hasLabel(i, /docs?|documentation|readme|wiki/i))
-  const staleCutoff = 90 * 24 * 60 * 60 * 1000
-  const staleIssues = openIssues.filter((i) => now - new Date(i.updated_at).getTime() > staleCutoff)
-  const oldBugCutoff = 180 * 24 * 60 * 60 * 1000
+  const staleIssuesListRaw = openIssues.filter((i) => now - new Date(i.updated_at).getTime() > staleCutoff)
   const oldBugIssues = bugIssues.filter((i) => now - new Date(i.created_at).getTime() > oldBugCutoff)
+  const totalIssuesDenominator = openIssues.length + closedIssues.length
+  const issueCloseRate = issuesAvailable && totalIssuesDenominator > 0
+    ? Math.round((closedIssues.length / totalIssuesDenominator) * 100)
+    : null
 
-  const openPRs = pulls.filter((p) => p.state === 'open')
-  const mergedPRs = pulls.filter((p) => p.merged_at)
-  const closedPRs = pulls.filter((p) => p.state === 'closed' && !p.merged_at)
+  // ── Pull Requests (avoid double-counting merged in closed) ──
+  const pullsAvailable = Array.isArray(pulls)
+  const openPRs = pullsAvailable ? pulls.filter((p) => p.state === 'open') : []
+  const mergedPRs = pullsAvailable ? pulls.filter((p) => Boolean(p.merged_at)) : []
+  const closedPRs = pullsAvailable ? pulls.filter((p) => p.state === 'closed' && !p.merged_at) : []
   const draftPRs = openPRs.filter((p) => p.draft)
-  const stalePRs = openPRs.filter((p) => now - new Date(p.updated_at).getTime() > staleCutoff)
+  const stalePRsListRaw = openPRs.filter((p) => now - new Date(p.updated_at).getTime() > staleCutoff)
+  const totalPRsDenominator = openPRs.length + mergedPRs.length + closedPRs.length
+  const prMergeRate = pullsAvailable && totalPRsDenominator > 0
+    ? Math.round((mergedPRs.length / totalPRsDenominator) * 100)
+    : null
 
-  const commitDates = commits.map((c) => new Date(c.commit?.author?.date).getTime()).filter(Boolean)
-  const recentCommits7d = commitDates.filter((d) => now - d < 7 * 24 * 60 * 60 * 1000).length
-  const recentCommits30d = commitDates.filter((d) => now - d < 30 * 24 * 60 * 60 * 1000).length
+  // ── Commits & Releases ──
+  const commitsList = Array.isArray(commitsRecent) ? commitsRecent : []
+  const commitsAvailable = Array.isArray(commitsRecent) || Array.isArray(commits30dRaw)
+  const commitDates = commitsList.map((c) => new Date(c.commit?.author?.date).getTime()).filter(Boolean)
+  const recentCommits7d = commitsAvailable
+    ? commitDates.filter((d) => now - d < 7 * 24 * 60 * 60 * 1000).length
+    : null
+  const recentCommits30d = Array.isArray(commits30dRaw)
+    ? commits30dRaw.length
+    : (Array.isArray(commitsRecent) ? commitDates.filter((d) => now - d < 30 * 24 * 60 * 60 * 1000).length : null)
   const lastCommitDate = commitDates.length ? new Date(Math.max(...commitDates)) : null
   const daysSinceCommit = lastCommitDate ? Math.floor((now - lastCommitDate.getTime()) / 86400000) : null
-  const recentAuthors = [...new Set(commits.slice(0, 30).map((c) => c.commit?.author?.name || c.author?.login).filter(Boolean))]
+  const recentAuthors = [...new Set(commitsList.slice(0, 30).map((c) => c.commit?.author?.name || c.author?.login).filter(Boolean))]
+
+  const releasesAvailable = Array.isArray(releases)
+  const releasesList = releasesAvailable ? releases : []
+  const latestRelease = releasesList[0] || null
+  const daysSinceRelease = latestRelease
+    ? Math.floor((now - new Date(latestRelease.published_at).getTime()) / 86400000)
+    : null
 
   const totalBytes = Object.values(languages).reduce((s, v) => s + v, 0)
   const langBreakdown = Object.entries(languages).map(([lang, bytes]) => ({
     lang, bytes, pct: totalBytes > 0 ? Math.round((bytes / totalBytes) * 1000) / 10 : 0
   })).sort((a, b) => b.bytes - a.bytes)
-  const primaryLang = (scanResult?.coreLanguages && scanResult.coreLanguages[0]) || langBreakdown[0]?.lang || repoData?.language || 'Unknown'
-
-  const latestRelease = releases[0] || null
-  const daysSinceRelease = latestRelease
-    ? Math.floor((now - new Date(latestRelease.published_at).getTime()) / 86400000)
-    : null
+  const primaryLang = (scanResult?.coreLanguages && scanResult.coreLanguages[0]) || langBreakdown[0]?.lang || repoData?.language || storedRepo?.language || 'Unknown'
 
   const topContributor = contributors[0] || null
   const totalContribs = contributors.reduce((s, c) => s + (c.contributions || 0), 0)
@@ -470,35 +883,112 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
     ? Math.round((topContributor.contributions / totalContribs) * 100) : 0
   const busFactor = bussFactorPct > 60 ? 'HIGH RISK' : bussFactorPct > 40 ? 'MEDIUM RISK' : 'LOW RISK'
 
-  const hasLicense = !!repoData?.license
-  const hasDescription = !!(repoData?.description && repoData.description.trim())
-  const hasTopics = (repoData?.topics || []).length > 0
-  const issueCloseRate = closedIssues.length + openIssues.length > 0
-    ? Math.round((closedIssues.length / (closedIssues.length + openIssues.length)) * 100) : 0
-  const prMergeRate = mergedPRs.length + openPRs.length + closedPRs.length > 0
-    ? Math.round((mergedPRs.length / (mergedPRs.length + openPRs.length + closedPRs.length)) * 100) : 0
+  const hasLicense = repoData ? Boolean(repoData.license) : null
+  const hasDescription = repoData ? Boolean(repoData.description && repoData.description.trim()) : Boolean(storedRepo?.description)
+  const hasTopics = (repoData?.topics || storedRepo?.topics || []).length > 0
 
-  const verifiedSecurityIssuesCount = scanResult?.metrics?.securityIssues ?? rawSecurityIssues.length
-
-  let healthScore = 75
-  if (issueCloseRate > 80) healthScore += 8
-  else if (issueCloseRate < 30) healthScore -= 10
-  if (prMergeRate > 75) healthScore += 6
-  else if (prMergeRate < 40) healthScore -= 8
-  if (verifiedSecurityIssuesCount > 0) {
-    healthScore -= Math.min(35, verifiedSecurityIssuesCount * 1.2)
+  // ── Test Health (strictly from real executed test results; never assumed from test files) ──
+  let testMetrics = options.testMetrics || null
+  if (!testMetrics) {
+    if (latestScan?.testResults?.executed) {
+      testMetrics = {
+        available: true,
+        executed: true,
+        passed: Boolean(latestScan.testResults.passed),
+        totalTests: latestScan.testResults.totalTests ?? null,
+        passedTests: latestScan.testResults.passedTests ?? null,
+        failedTests: latestScan.testResults.failedTests ?? null,
+        coveragePct: latestScan.testResults.coveragePct ?? null,
+        source: 'code_quality_scan_tests',
+        ranAt: latestScan.createdAt || null
+      }
+    } else {
+      const latestPrWithTests = prRecords.find((p) => p?.validationSummary?.testsExecuted)
+      if (latestPrWithTests) {
+        testMetrics = {
+          available: true,
+          executed: true,
+          passed: Boolean(latestPrWithTests.validationSummary.testsPassed),
+          totalTests: null,
+          passedTests: null,
+          failedTests: null,
+          coveragePct: null,
+          source: 'pr_validation_tests',
+          ranAt: latestPrWithTests.updatedAt || latestPrWithTests.createdAt || null
+        }
+      }
+    }
   }
-  if (daysSinceCommit !== null && daysSinceCommit > 365) healthScore -= 15
-  else if (daysSinceCommit !== null && daysSinceCommit < 7) healthScore += 5
-  if (hasLicense) healthScore += 5
-  if (hasDescription) healthScore += 3
-  healthScore = Math.max(25, Math.min(100, Math.round(healthScore)))
-  const healthTier = healthScore >= 80 ? 'Excellent' : healthScore >= 65 ? 'Good' : healthScore >= 45 ? 'Fair' : 'Needs Attention'
+
+  // ── Centralized Multi-Dimensional Health Score Calculation ──
+  const healthReport = calculateRepositoryHealth({
+    latestScan,
+    scanResult,
+    issuesMetrics: issuesAvailable ? {
+      available: true,
+      openCount: openIssues.length,
+      closedCount: closedIssues.length,
+      bugCount: bugIssues.length,
+      staleCount: staleIssuesListRaw.length,
+      securityLabeledCount: rawSecurityIssues.length
+    } : { available: false, error: apiErrors.issues?.message || (!isGitHubRepo ? 'Local repository has no GitHub issues' : undefined) },
+    prMetrics: pullsAvailable ? {
+      available: true,
+      totalCount: totalPRsDenominator,
+      openCount: openPRs.length,
+      mergedCount: mergedPRs.length,
+      closedCount: closedPRs.length,
+      staleCount: stalePRsListRaw.length,
+      mergeRate: prMergeRate
+    } : { available: false, error: apiErrors.pulls?.message || (!isGitHubRepo ? 'Local repository has no GitHub pull requests' : undefined) },
+    maintenanceMetrics: (commitsAvailable || repoData) ? {
+      available: true,
+      commits30d: recentCommits30d ?? 0,
+      daysSinceCommit,
+      lastCommitDate: lastCommitDate?.toISOString() || null,
+      totalReleases: releasesList.length,
+      hasLicense: Boolean(hasLicense),
+      hasDescription: Boolean(hasDescription),
+      isArchived: Boolean(repoData?.archived),
+      source: 'github_commits_meta'
+    } : { available: false, error: apiErrors.commits?.message || apiErrors.repository?.message || (!isGitHubRepo ? 'Local repository commit history unavailable via GitHub API' : undefined) },
+    testMetrics
+  }, { nowMs: now, weights: options.weights, config: options.config })
+
+  // ── Genuine Code Quality & Security Findings (separate from checklist alerts) ──
+  const realScannerSummary = healthReport.dimensions.codeQuality.available
+    ? {
+        criticalFindings: healthReport.dimensions.codeQuality.severityCounts?.critical || 0,
+        highFindings: healthReport.dimensions.codeQuality.severityCounts?.high || 0,
+        mediumFindings: healthReport.dimensions.codeQuality.severityCounts?.medium || 0,
+        lowFindings: healthReport.dimensions.codeQuality.severityCounts?.low || 0
+      }
+    : {
+        criticalFindings: 0,
+        highFindings: 0,
+        mediumFindings: 0,
+        lowFindings: 0
+      }
+
+  const securityFindingsCount = healthReport.dimensions.security.available
+    ? (healthReport.dimensions.security.securityFindingsCount ?? 0)
+    : null
 
   const findings = []
 
-  // Add SAST findings first
-  if (scanResult?.securityVulnerabilities?.length) {
+  if (latestScan?.findings?.length) {
+    latestScan.findings.slice(0, 40).forEach((f) => {
+      const sev = (f.severity || 'low').toLowerCase()
+      const mappedSev = ['critical', 'high', 'medium', 'low'].includes(sev) ? sev : 'low'
+      findings.push({
+        severity: mappedSev,
+        icon: mappedSev === 'critical' ? '🚨' : (mappedSev === 'high' ? '⚠️' : mappedSev === 'medium' ? '🛡️' : 'ℹ️'),
+        category: f.category || 'Code Quality',
+        title: `${(f.scanner || 'SCANNER').toUpperCase()} (${f.ruleId || 'rule'}): ${f.title || f.message}`,
+        detail: `${f.filePath || 'file'}:${f.line || 1} — ${f.message || ''}`
+      })
+    })
+  } else if (scanResult?.securityVulnerabilities?.length) {
     scanResult.securityVulnerabilities.forEach((v) => {
       findings.push({
         severity: v.severity.toLowerCase(),
@@ -508,23 +998,38 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
         detail: `Vulnerable Target: ${v.target} — Risk: ${v.risk}`
       })
     })
-  } else if (rawSecurityIssues.length) {
-    findings.push({ severity: 'critical', icon: '🚨', category: 'Security', title: `${rawSecurityIssues.length} security issue(s) open`, detail: 'Review and patch from GitHub.' })
   }
 
-  if (bugIssues.length > 0) findings.push({ severity: bugIssues.length > 15 ? 'high' : 'medium', icon: '🐛', category: 'Bugs', title: `${bugIssues.length} open bugs`, detail: 'Sourced from GitHub issue labels.' })
-  if (!hasLicense) findings.push({ severity: 'high', icon: '📄', category: 'Legal', title: 'No license detected', detail: 'Add a license on GitHub.' })
-  if (daysSinceCommit !== null && daysSinceCommit > 90) findings.push({ severity: 'medium', icon: '🕐', category: 'Activity', title: `Last commit ${daysSinceCommit} days ago`, detail: 'Repository activity from GitHub commits.' })
-  if (stalePRs.length) findings.push({ severity: 'medium', icon: '🔀', category: 'Pull Requests', title: `${stalePRs.length} stale pull request(s)`, detail: 'Open PRs idle 90+ days.' })
-  if (!findings.length) findings.push({ severity: 'low', icon: '✅', category: 'Health', title: 'No major issues flagged', detail: 'Based on current GitHub labels and activity.' })
+  if (issuesAvailable && bugIssues.length > 0) {
+    findings.push({ severity: bugIssues.length > 15 ? 'high' : 'medium', icon: '🐛', category: 'Bugs', title: `${bugIssues.length} open GitHub bug issue(s)`, detail: 'Open issues labeled bug/error/defect on GitHub (not counted as scanner findings).' })
+  }
+  if (repoData && !repoData.license) {
+    findings.push({ severity: 'low', icon: '📄', category: 'Hygiene', title: 'No repository license metadata on GitHub', detail: 'Add an SPDX license file for clearer open-source compliance.' })
+  }
+  if (daysSinceCommit !== null && daysSinceCommit > 90) {
+    findings.push({ severity: 'medium', icon: '🕐', category: 'Maintenance', title: `Last commit ${daysSinceCommit} days ago`, detail: 'Repository commit history from GitHub Commits API.' })
+  }
+  if (pullsAvailable && stalePRsListRaw.length > 0) {
+    findings.push({ severity: 'medium', icon: '🔀', category: 'Pull Requests', title: `${stalePRsListRaw.length} stale pull request(s)`, detail: 'Open PRs with no updates in 90+ days.' })
+  }
 
   const insights = [
-    `GitHub stats: ${(repoData?.stargazers_count || storedRepo?.stars || 0).toLocaleString()} stars, ${(repoData?.forks_count || 0).toLocaleString()} forks.`,
-    `${bugIssues.length} open bugs of ${openIssues.length} open issues.`,
-    `${openPRs.length} open PRs, merge rate ${prMergeRate}%.`,
-    daysSinceCommit !== null ? `Last commit ${daysSinceCommit} day(s) ago; ${recentCommits30d} commits in 30 days.` : 'No commit history available.',
-    `Primary stack: ${primaryLang}.`,
-    verifiedSecurityIssuesCount > 0 ? `Flagged ${verifiedSecurityIssuesCount} security issues across SAST heuristics and dependency CVEs.` : 'Codebase security audit passed.'
+    repoData
+      ? `GitHub metadata: ${(repoData.stargazers_count || 0).toLocaleString()} stars, ${(repoData.forks_count || 0).toLocaleString()} forks.`
+      : `Repository source: ${storedRepo?.fullName || storedRepo?.name || `${owner}/${name}`}.`,
+    issuesAvailable
+      ? `GitHub issues: ${openIssues.length} open (${bugIssues.length} labeled bugs), ${closedIssues.length} closed${issueCloseRate !== null ? ` (${issueCloseRate}% close rate)` : ' (0 total issues)'}.`
+      : `GitHub issues unavailable: ${apiErrors.issues?.message || 'not queried'}.`,
+    pullsAvailable
+      ? `GitHub pull requests: ${openPRs.length} open, ${mergedPRs.length} merged, ${closedPRs.length} closed${prMergeRate !== null ? ` (${prMergeRate}% merge rate)` : ' (0 total PRs)'}.`
+      : `GitHub pull requests unavailable: ${apiErrors.pulls?.message || 'not queried'}.`,
+    commitsAvailable
+      ? (daysSinceCommit !== null ? `Commits: ${recentCommits30d ?? 0} in past 30 days; last commit ${daysSinceCommit} day(s) ago.` : 'Commits: 0 commits returned in repository history.')
+      : `Commit history unavailable: ${apiErrors.commits?.message || 'not queried'}.`,
+    healthReport.dimensions.codeQuality.available
+      ? `Code Quality (${healthReport.dimensions.codeQuality.source}): score ${healthReport.dimensions.codeQuality.score}/100 across ${healthReport.dimensions.codeQuality.totalFindings} finding(s).`
+      : 'Code Quality scan has not been executed yet; run Code Quality scan to include linter findings.',
+    `Overall Repository Health: ${healthReport.healthScore !== null ? `${healthReport.healthScore}/100 (Grade ${healthReport.grade} · ${healthReport.healthTier})` : 'Insufficient Data'}.`
   ]
 
   const fmtIssue = (i) => ({
@@ -537,76 +1042,96 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
     comments: i.comments
   })
 
-  // Format security issues list for UI table
-  const securityIssuesList = scanResult?.securityVulnerabilities?.length
-    ? scanResult.securityVulnerabilities.map((v, idx) => ({
-        number: idx + 1,
-        title: `${v.issueType}: ${v.description}`,
-        htmlUrl: storedRepo?.htmlUrl ? `${storedRepo.htmlUrl}/blob/${resolvedBranch}/${v.target.split('#')[0]}` : '#',
-        labels: [v.severity.toUpperCase(), 'SAST'],
-        createdAt: new Date().toISOString(),
-        user: 'sycnops-sast',
-        daysOld: 0
-      }))
-    : rawSecurityIssues.slice(0, 10).map(fmtIssue)
+  const securityIssuesList = latestScan?.findings?.length
+    ? latestScan.findings
+        .filter((f) => String(f.category || '').toLowerCase() === 'security')
+        .slice(0, 25)
+        .map((f, idx) => ({
+          number: idx + 1,
+          title: `${f.ruleId || 'SECURITY'}: ${f.message || f.title}`,
+          htmlUrl: storedRepo?.htmlUrl && f.filePath ? `${storedRepo.htmlUrl}/blob/${resolvedBranch}/${f.filePath}#L${f.line || 1}` : '#',
+          labels: [String(f.severity || 'MEDIUM').toUpperCase(), String(f.scanner || 'SAST').toUpperCase()],
+          createdAt: latestScan.createdAt || new Date(now).toISOString(),
+          user: f.scanner || 'syncops-scanner',
+          daysOld: 0
+        }))
+    : (scanResult?.securityVulnerabilities?.length
+      ? scanResult.securityVulnerabilities.map((v, idx) => ({
+          number: idx + 1,
+          title: `${v.issueType}: ${v.description}`,
+          htmlUrl: storedRepo?.htmlUrl ? `${storedRepo.htmlUrl}/blob/${resolvedBranch}/${v.target.split('#')[0]}` : '#',
+          labels: [v.severity.toUpperCase(), 'SAST'],
+          createdAt: new Date(now).toISOString(),
+          user: 'sycnops-sast',
+          daysOld: 0
+        }))
+      : rawSecurityIssues.slice(0, 10).map(fmtIssue))
 
   return {
-    healthScore, healthTier, issueCloseRate, prMergeRate,
-    openBugs: bugIssues.length,
-    securityIssues: verifiedSecurityIssuesCount,
-    perfIssues: perfIssues.length,
-    docIssues: docIssues.length,
-    openFeatureRequests: featureIssues.length,
-    staleIssues: staleIssues.length,
-    oldBugs: oldBugIssues.length,
-    totalOpenIssues: openIssues.length,
-    totalClosedIssues: closedIssues.length,
-    openPRs: openPRs.length,
-    mergedPRs: mergedPRs.length,
-    closedPRs: closedPRs.length,
-    draftPRs: draftPRs.length,
-    stalePRs: stalePRs.length,
-    recentCommits7d, recentCommits30d, daysSinceCommit,
+    healthScore: healthReport.healthScore,
+    healthGrade: healthReport.grade,
+    healthTier: healthReport.healthTier,
+    healthStatus: healthReport.healthStatus,
+    healthBreakdown: healthReport,
+    issueCloseRate,
+    prMergeRate,
+    openBugs: issuesAvailable ? bugIssues.length : null,
+    securityIssues: securityFindingsCount,
+    perfIssues: issuesAvailable ? perfIssues.length : null,
+    docIssues: issuesAvailable ? docIssues.length : null,
+    openFeatureRequests: issuesAvailable ? featureIssues.length : null,
+    staleIssues: issuesAvailable ? staleIssuesListRaw.length : null,
+    oldBugs: issuesAvailable ? oldBugIssues.length : null,
+    totalOpenIssues: issuesAvailable ? openIssues.length : null,
+    totalClosedIssues: issuesAvailable ? closedIssues.length : null,
+    openPRs: pullsAvailable ? openPRs.length : null,
+    mergedPRs: pullsAvailable ? mergedPRs.length : null,
+    closedPRs: pullsAvailable ? closedPRs.length : null,
+    draftPRs: pullsAvailable ? draftPRs.length : null,
+    stalePRs: pullsAvailable ? stalePRsListRaw.length : null,
+    recentCommits7d,
+    recentCommits30d,
+    daysSinceCommit,
     lastCommitDate: lastCommitDate?.toISOString() || null,
     recentAuthors,
-    hasLicense,
+    hasLicense: Boolean(hasLicense),
     licenseName: repoData?.license?.spdx_id || repoData?.license?.name || null,
-    hasDescription,
-    hasWiki: !!repoData?.has_wiki,
+    hasDescription: Boolean(hasDescription),
+    hasWiki: Boolean(repoData?.has_wiki),
     hasTopics,
-    topicsCount: (repoData?.topics || []).length,
-    isArchived: !!repoData?.archived,
-    isForked: !!repoData?.fork,
-    repoSize: repoData?.size || 0,
+    topicsCount: (repoData?.topics || storedRepo?.topics || []).length,
+    isArchived: Boolean(repoData?.archived),
+    isForked: Boolean(repoData?.fork),
+    repoSize: repoData?.size || storedRepo?.size || 0,
     defaultBranch: resolvedBranch,
-    openIssuesCount: repoData?.open_issues_count || 0,
-    watchersCount: repoData?.watchers_count || 0,
+    openIssuesCount: repoData?.open_issues_count ?? null,
+    watchersCount: repoData?.watchers_count ?? storedRepo?.watchers ?? null,
     latestRelease: latestRelease ? {
       tagName: latestRelease.tag_name, name: latestRelease.name,
       publishedAt: latestRelease.published_at, htmlUrl: latestRelease.html_url,
       prerelease: latestRelease.prerelease
     } : null,
     daysSinceRelease,
-    totalReleases: releases.length,
-    preReleases: releases.filter((r) => r.prerelease).length,
+    totalReleases: releasesAvailable ? releasesList.length : null,
+    preReleases: releasesAvailable ? releasesList.filter((r) => r.prerelease).length : null,
     topContributor: topContributor ? {
       login: topContributor.login, avatar: topContributor.avatar_url,
       contributions: topContributor.contributions, pct: bussFactorPct
     } : null,
     contributorsCount: contributors.length,
     busFactor, bussFactorPct, primaryLang, langBreakdown,
-    branchCount: branches.length,
+    branchCount: branches.length || null,
     bugs: bugIssues.slice(0, 20).map(fmtIssue),
     securityIssuesList,
     perfIssuesList: perfIssues.slice(0, 10).map(fmtIssue),
-    stalePRsList: stalePRs.slice(0, 10).map((p) => ({
+    stalePRsList: stalePRsListRaw.slice(0, 10).map((p) => ({
       number: p.number, title: p.title, htmlUrl: p.html_url,
       user: p.user?.login, createdAt: p.created_at, updatedAt: p.updated_at,
       draft: p.draft,
       daysOld: Math.floor((now - new Date(p.updated_at).getTime()) / 86400000)
     })),
     featureRequests: featureIssues.slice(0, 10).map(fmtIssue),
-    recentCommits: commits.slice(0, 15).map((c) => ({
+    recentCommits: commitsList.slice(0, 15).map((c) => ({
       sha: c.sha?.substring(0, 7),
       message: c.commit?.message?.split('\n')[0] || '',
       author: c.commit?.author?.name || c.author?.login || 'unknown',
@@ -614,7 +1139,7 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
       date: c.commit?.author?.date,
       htmlUrl: c.html_url
     })),
-    staleIssuesList: staleIssues.slice(0, 10).map((i) => ({
+    staleIssuesList: staleIssuesListRaw.slice(0, 10).map((i) => ({
       number: i.number, title: i.title, htmlUrl: i.html_url,
       createdAt: i.created_at, updatedAt: i.updated_at,
       user: i.user?.login,
@@ -623,17 +1148,24 @@ export async function buildAnalysis(owner, name, storedRepo, customToken) {
     findings,
     recommendations: findings.slice(0, 6).map((f) => ({ priority: f.severity, text: f.title })),
     insights,
-    summary: {
-      criticalFindings: findings.filter((f) => f.severity === 'critical').length,
-      highFindings: findings.filter((f) => f.severity === 'high').length,
-      mediumFindings: findings.filter((f) => f.severity === 'medium').length,
-      lowFindings: findings.filter((f) => f.severity === 'low').length
-    },
+    summary: realScannerSummary,
     summaryTable: scanResult?.summaryTable || [],
     componentBreakdown: scanResult?.componentBreakdown || [],
     securityVulnerabilities: scanResult?.securityVulnerabilities || [],
     projectDependencies: scanResult?.projectDependencies || [],
-    scanMetrics: scanResult?.metrics || null
+    scanMetrics: scanResult?.metrics || null,
+    freshness: {
+      cached: false,
+      cacheHit: false,
+      calculatedAt: healthReport.calculatedAt,
+      lastScanAt: healthReport.dimensions.codeQuality.lastScanAt || null,
+      isScanOutdated: Boolean(healthReport.dimensions.codeQuality.isScanOutdated),
+      scanSource: healthReport.dimensions.codeQuality.source,
+      staleThresholdDays: healthReport.config.staleThresholdDays,
+      commitsWindowDays: healthReport.config.commitsWindowDays
+    },
+    unavailableMetrics: healthReport.unavailableMetrics,
+    apiErrors: Object.keys(apiErrors).length > 0 ? apiErrors : null
   }
 }
 
@@ -656,13 +1188,21 @@ export async function fetchDetails(owner, name, repo, customToken) {
       comments: i.comments, htmlUrl: i.html_url,
       body: (i.body || '').substring(0, 300)
     })),
-    pulls: (Array.isArray(pulls) ? pulls : []).map((p) => ({
-      id: p.id, number: p.number, title: p.title, state: p.state,
-      user: p.user?.login, avatar: p.user?.avatar_url,
-      createdAt: p.created_at, updatedAt: p.updated_at,
-      draft: p.draft, htmlUrl: p.html_url,
-      head: p.head?.ref, base: p.base?.ref
-    })),
+    pulls: (Array.isArray(pulls) ? pulls : []).map((p) => {
+      const isMerged = Boolean(p.merged_at)
+      return {
+        id: p.id, number: p.number, title: p.title,
+        description: p.body || '',
+        state: p.state,
+        merged: isMerged,
+        status: isMerged ? 'merged' : p.state,
+        user: p.user?.login, avatar: p.user?.avatar_url,
+        createdAt: p.created_at, updatedAt: p.updated_at,
+        mergedAt: p.merged_at || null, closedAt: p.closed_at || null,
+        draft: p.draft, htmlUrl: p.html_url,
+        head: p.head?.ref, base: p.base?.ref
+      }
+    }),
     commits: (Array.isArray(commits) ? commits : []).map((c) => mapCommit(c, repo.fullName)),
     languages,
     contributors: (Array.isArray(contributors) ? contributors : []).map((c) => ({
@@ -812,7 +1352,8 @@ export async function calculateRepositoryPipeline(repo, customToken) {
   const componentBreakdown = scanResult?.componentBreakdown || []
   const securityVulnerabilities = scanResult?.securityVulnerabilities || []
   const projectDependencies = scanResult?.projectDependencies || []
-  const healthScore = Math.max(50, Math.min(98, 96 - Math.round(securityIssues * 1.1)))
+  const pipelineHealth = calculateRepositoryHealth({ scanResult })
+  const healthScore = pipelineHealth.healthScore
 
   const totalTimeMs = Math.max(180, Math.round(performance.now() - startPerf))
   const totalSeconds = (totalTimeMs / 1000).toFixed(2) + 's'
@@ -932,7 +1473,7 @@ export async function calculateRepositoryPipeline(repo, customToken) {
       logs: [
         'Running static analysis, SAST lint rules, and secret token detectors...',
         `Flagged ${securityIssues} security issue(s) / recommendations (SAST + Dependency CVEs)`,
-        `Overall Code Health Score: ${healthScore}/100`,
+        `Overall Code Health Score: ${healthScore !== null ? `${healthScore}/100` : 'Unavailable (run scan)'}`,
         '✓ Quality baseline checks verified.'
       ],
       details: {

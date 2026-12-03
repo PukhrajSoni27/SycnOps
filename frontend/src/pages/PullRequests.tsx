@@ -6,7 +6,8 @@ import {
   Sparkles, CheckCircle2, XCircle, ShieldCheck, ShieldAlert,
   ArrowRight, FileDiff, Check, ChevronDown, ChevronUp, Lock
 } from 'lucide-react'
-import { usePullRequestsQuery, useRepositoriesQuery } from '@/hooks/useApi'
+import { Link } from 'react-router-dom'
+import { usePullRequestsWithMetaQuery, useRepositoriesQuery, useGitHubAccountStatusQuery } from '@/hooks/useApi'
 import { useRepositoryContext } from '@/context/RepositoryContext'
 import {
   type AIPatch,
@@ -15,7 +16,9 @@ import {
   preparePullRequest,
   validatePullRequest,
   createPullRequest,
-  syncPullRequestStatus
+  syncPullRequestStatus,
+  saveGitHubAccountToken,
+  disconnectGitHubAccount
 } from '@/services/api'
 
 // Status badge config
@@ -63,6 +66,8 @@ export default function PullRequests() {
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'merged' | 'closed'>('all')
 
+  const { data: repositories = [], isLoading: reposLoading } = useRepositoriesQuery()
+
   const effectiveRepoId =
     repoFilter === 'all'
       ? undefined
@@ -70,12 +75,34 @@ export default function PullRequests() {
         ? repoFilter
         : (contextRepoId || undefined)
 
-  const { data: pullRequests = [], isLoading, refetch, isFetching } = usePullRequestsQuery(effectiveRepoId)
-  const { data: repositories = [] } = useRepositoriesQuery()
+  const canFetchPRs = !reposLoading && repositories.length > 0 && (repoFilter === 'all' || Boolean(effectiveRepoId))
+  const {
+    data: prResponse,
+    isLoading,
+    isError,
+    error: prError,
+    refetch,
+    isFetching
+  } = usePullRequestsWithMetaQuery(effectiveRepoId, canFetchPRs)
 
-  // Reset local filter when global topbar repository changes
+  const pullRequests = prResponse?.data || []
+  const backendMetrics = prResponse?.metrics
+  const partialRepoErrors = prResponse?.repoErrors || []
+
+  const { data: ghAccount, refetch: refetchGhAccount } = useGitHubAccountStatusQuery()
+  const [showTokenPanel, setShowTokenPanel] = useState(false)
+  const [patInput, setPatInput] = useState('')
+  const [savingPat, setSavingPat] = useState(false)
+  const [patError, setPatError] = useState<string | null>(null)
+  const [syncError, setSyncError] = useState<string | null>(null)
+
+  // Reset local filter, error banners and modal repo when global topbar repository changes
   useEffect(() => {
     setRepoFilter('selected')
+    setSyncError(null)
+    if (contextRepoId) {
+      setSelectedRepoId(contextRepoId)
+    }
   }, [contextRepoId])
 
   // PR Creation Modal State
@@ -115,14 +142,15 @@ export default function PullRequests() {
   // Syncing status on single PR card
   const [syncingPrId, setSyncingPrId] = useState<string | null>(null)
 
-  // Compute summary stats
-  const open = pullRequests.filter(p => p.status === 'open').length
-  const merged = pullRequests.filter(p => p.status === 'merged').length
-  const closed = pullRequests.filter(p => p.status === 'closed').length
-  const drafts = pullRequests.filter((p: any) => p.draft).length
-  const aiRemediations = pullRequests.filter((p: any) => p.aiFix).length
-  const mergeRate = pullRequests.length > 0 ? Math.round((merged / pullRequests.length) * 100) : 0
+  // Compute summary stats (strictly avoid double-counting merged PRs as closed)
+  const open = backendMetrics?.open ?? pullRequests.filter(p => !p.merged && p.status === 'open').length
+  const merged = backendMetrics?.merged ?? pullRequests.filter(p => Boolean(p.merged || p.mergedAt || p.status === 'merged')).length
+  const closed = backendMetrics?.closed ?? pullRequests.filter(p => !p.merged && !p.mergedAt && p.status !== 'merged' && p.status === 'closed').length
+  const drafts = backendMetrics?.drafts ?? pullRequests.filter((p: any) => p.draft).length
+  const aiRemediations = backendMetrics?.aiFixCount ?? pullRequests.filter((p: any) => p.aiFix).length
+  const mergeRate = backendMetrics?.mergeRate ?? (pullRequests.length > 0 ? Math.round((merged / pullRequests.length) * 100) : 0)
   const authors = [...new Set(pullRequests.map(p => p.author).filter(Boolean))]
+  const contributorsCount = backendMetrics?.contributorsCount ?? authors.length
 
   // Handle URL query parameters (e.g. ?create=true&repoId=501&patchId=...)
   useEffect(() => {
@@ -186,14 +214,14 @@ export default function PullRequests() {
   const byRepo = repositories.map(repo => {
     const repoPRs = pullRequests.filter(p =>
       p.repo === repo.fullName || p.repo === repo.name ||
-      p.repo?.startsWith(repo.name) || p.repo?.endsWith(repo.name)
+      Boolean(p.repo && p.repo.endsWith('/' + repo.name))
     )
     return {
       repo,
       total: repoPRs.length,
-      open: repoPRs.filter(p => p.status === 'open').length,
-      merged: repoPRs.filter(p => p.status === 'merged').length,
-      closed: repoPRs.filter(p => p.status === 'closed').length,
+      open: repoPRs.filter(p => !p.merged && p.status === 'open').length,
+      merged: repoPRs.filter(p => Boolean(p.merged || p.mergedAt || p.status === 'merged')).length,
+      closed: repoPRs.filter(p => !p.merged && !p.mergedAt && p.status === 'closed').length,
     }
   }).filter(r => r.total > 0)
 
@@ -316,18 +344,50 @@ export default function PullRequests() {
 
   // Single PR Live Status Sync
   const handleSyncPR = async (pr: any) => {
-    const repoMatch = repositories.find(r => r.fullName === pr.repo || r.name === pr.repo)
-    const repoId = repoMatch?.id || pr.repositoryId || selectedRepoId
-    if (!repoId) return
-
+    setSyncError(null)
     setSyncingPrId(String(pr.id))
     try {
-      await syncPullRequestStatus(repoId, pr.prId || pr.id)
+      if (pr.prId) {
+        const repoMatch = repositories.find(r => r.fullName === pr.repo || r.name === pr.repo)
+        const repoId = repoMatch?.id || pr.repositoryId || selectedRepoId
+        if (repoId) {
+          await syncPullRequestStatus(repoId, pr.prId)
+        }
+      }
       await refetch()
-    } catch (err) {
-      console.warn('Sync failed:', err)
+    } catch (err: any) {
+      setSyncError(err?.message || `Failed to synchronize PR #${pr.number || pr.id} with GitHub.`)
     } finally {
       setSyncingPrId(null)
+    }
+  }
+
+  const handleSaveGitHubPat = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!patInput.trim()) return
+    setSavingPat(true)
+    setPatError(null)
+    try {
+      await saveGitHubAccountToken(patInput.trim())
+      setPatInput('')
+      setShowTokenPanel(false)
+      await refetchGhAccount()
+      await refetch()
+    } catch (err: any) {
+      setPatError(err?.message || 'Failed to validate GitHub token.')
+    } finally {
+      setSavingPat(false)
+    }
+  }
+
+  const handleDisconnectGitHubPat = async () => {
+    setPatError(null)
+    try {
+      await disconnectGitHubAccount()
+      await refetchGhAccount()
+      await refetch()
+    } catch (err: any) {
+      setPatError(err?.message || 'Failed to disconnect GitHub credentials.')
     }
   }
 
@@ -353,11 +413,37 @@ export default function PullRequests() {
           </p>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          {/* GitHub Auth Status Button */}
+          <button
+            onClick={() => setShowTokenPanel((v) => !v)}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6,
+              padding: '10px 14px', borderRadius: 10,
+              backgroundColor: ghAccount?.connected ? 'rgba(16,185,129,0.08)' : 'rgba(245,158,11,0.08)',
+              border: `1px solid ${ghAccount?.connected ? 'rgba(16,185,129,0.3)' : 'rgba(245,158,11,0.35)'}`,
+              color: ghAccount?.connected ? '#10B981' : '#FCD34D',
+              fontFamily: 'var(--font-tech)', fontSize: '11px', fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            <Lock style={{ width: 13, height: 13 }} />
+            {ghAccount?.connected
+              ? `GitHub: ${ghAccount.login ? `@${ghAccount.login}` : ghAccount.tokenPreview}`
+              : 'Connect GitHub Token'}
+          </button>
+
           {/* Create AI Fix PR Button */}
           <button
+            disabled={repositories.length === 0}
             onClick={() => {
               setModalStep(1)
+              setWorkingTreeClean(null)
+              setUncommittedFiles([])
+              setValidationResult(null)
+              setValidationError(null)
+              setOverrideValidation(false)
+              setConfirmedByUser(false)
               setCreatedPR(null)
               setCreateError(null)
               setIsModalOpen(true)
@@ -365,16 +451,16 @@ export default function PullRequests() {
             style={{
               display: 'flex', alignItems: 'center', gap: 8,
               padding: '10px 20px', borderRadius: 10,
-              background: 'linear-gradient(135deg, #DC2626 0%, #991B1B 100%)',
-              border: '1px solid #F59E0B',
-              color: '#FFF',
-              boxShadow: '0 4px 15px rgba(220, 38, 38, 0.35)',
+              background: repositories.length === 0 ? 'rgba(255,255,255,0.06)' : 'linear-gradient(135deg, #DC2626 0%, #991B1B 100%)',
+              border: `1px solid ${repositories.length === 0 ? 'var(--border)' : '#F59E0B'}`,
+              color: repositories.length === 0 ? 'var(--text-muted)' : '#FFF',
+              boxShadow: repositories.length === 0 ? 'none' : '0 4px 15px rgba(220, 38, 38, 0.35)',
               fontFamily: 'var(--font-tech)', fontSize: '12px', fontWeight: 700,
-              letterSpacing: '0.08em', cursor: 'pointer',
+              letterSpacing: '0.08em', cursor: repositories.length === 0 ? 'not-allowed' : 'pointer',
               transition: 'all 0.25s'
             }}
-            onMouseEnter={e => { (e.currentTarget as HTMLElement).style.transform = 'translateY(-2px)'; (e.currentTarget as HTMLElement).style.boxShadow = '0 6px 20px rgba(245, 158, 11, 0.4)' }}
-            onMouseLeave={e => { (e.currentTarget as HTMLElement).style.transform = 'translateY(0)'; (e.currentTarget as HTMLElement).style.boxShadow = '0 4px 15px rgba(220, 38, 38, 0.35)' }}
+            onMouseEnter={e => { if (repositories.length > 0) { (e.currentTarget as HTMLElement).style.transform = 'translateY(-2px)'; (e.currentTarget as HTMLElement).style.boxShadow = '0 6px 20px rgba(245, 158, 11, 0.4)' } }}
+            onMouseLeave={e => { (e.currentTarget as HTMLElement).style.transform = 'translateY(0)'; (e.currentTarget as HTMLElement).style.boxShadow = repositories.length === 0 ? 'none' : '0 4px 15px rgba(220, 38, 38, 0.35)' }}
           >
             <Sparkles style={{ width: 15, height: 15, color: '#FCD34D' }} />
             CREATE AI FIX PR
@@ -382,14 +468,14 @@ export default function PullRequests() {
 
           <button
             onClick={() => refetch()}
-            disabled={isFetching}
+            disabled={isFetching || !canFetchPRs}
             style={{
               display: 'flex', alignItems: 'center', gap: 8,
               padding: '10px 18px', borderRadius: 10,
               backgroundColor: isFetching ? 'rgba(16,185,129,0.05)' : 'rgba(16,185,129,0.1)',
               border: '1px solid rgba(16,185,129,0.3)', color: 'var(--emerald)',
               fontFamily: 'var(--font-tech)', fontSize: '12px', fontWeight: 600,
-              letterSpacing: '0.08em', cursor: isFetching ? 'not-allowed' : 'pointer',
+              letterSpacing: '0.08em', cursor: isFetching || !canFetchPRs ? 'not-allowed' : 'pointer',
               transition: 'all 0.2s'
             }}
           >
@@ -399,17 +485,92 @@ export default function PullRequests() {
         </div>
       </div>
 
-      {/* ── Summary Stats Row ── */}
-      {!isLoading && (
+      {/* ── Collapsible GitHub Credentials Panel ── */}
+      {showTokenPanel && (
+        <div style={{ ...cardStyle, marginBottom: 24, border: '1px solid rgba(245,158,11,0.3)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div>
+              <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '17px', color: 'var(--text)', margin: 0 }}>
+                GitHub Personal Access Token (Encrypted per User)
+              </h3>
+              <p style={{ fontFamily: 'var(--font-sans)', fontSize: '12px', color: 'var(--text-muted)', marginTop: 4 }}>
+                Required for private repositories and avoiding GitHub&apos;s 60 req/hr unauthenticated rate limit. Tokens are AES-256-GCM encrypted and never returned to the browser.
+              </p>
+            </div>
+            {ghAccount?.connected && (
+              <button
+                onClick={handleDisconnectGitHubPat}
+                style={{ padding: '6px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.3)', color: '#F87171', fontFamily: 'var(--font-tech)', fontSize: '11px', cursor: 'pointer' }}
+              >
+                Disconnect Token
+              </button>
+            )}
+          </div>
+
+          <form onSubmit={handleSaveGitHubPat} style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <input
+              type="password"
+              value={patInput}
+              onChange={(e) => setPatInput(e.target.value)}
+              placeholder="ghp_... or github_pat_..."
+              style={{
+                flex: 1, minWidth: 260, padding: '10px 14px', borderRadius: 8,
+                backgroundColor: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)',
+                color: 'var(--text)', fontFamily: 'var(--font-mono)', fontSize: '12px', outline: 'none'
+              }}
+            />
+            <button
+              type="submit"
+              disabled={savingPat || !patInput.trim()}
+              style={{
+                padding: '10px 18px', borderRadius: 8,
+                backgroundColor: 'var(--emerald)', color: '#050505',
+                border: 'none', fontFamily: 'var(--font-tech)', fontSize: '12px', fontWeight: 700,
+                cursor: savingPat || !patInput.trim() ? 'not-allowed' : 'pointer'
+              }}
+            >
+              {savingPat ? 'Verifying…' : 'Verify & Save Token'}
+            </button>
+          </form>
+          {patError && (
+            <p style={{ fontFamily: 'var(--font-sans)', fontSize: '12px', color: '#F87171', marginTop: 8 }}>{patError}</p>
+          )}
+        </div>
+      )}
+
+      {/* ── Sync Error Alert ── */}
+      {syncError && (
+        <div style={{ ...cardStyle, marginBottom: 20, padding: '14px 18px', border: '1px solid rgba(239,68,68,0.4)', backgroundColor: 'rgba(239,68,68,0.08)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <span style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: '#fca5a5' }}>{syncError}</span>
+          <button onClick={() => setSyncError(null)} style={{ background: 'transparent', border: 'none', color: '#fca5a5', cursor: 'pointer' }}>✕</button>
+        </div>
+      )}
+
+      {/* ── Partial Multi-Repo Error Alert ── */}
+      {!isError && partialRepoErrors.length > 0 && (
+        <div style={{ ...cardStyle, marginBottom: 20, padding: '14px 18px', border: '1px solid rgba(245,158,11,0.4)', backgroundColor: 'rgba(245,158,11,0.08)' }}>
+          <p style={{ fontFamily: 'var(--font-tech)', fontSize: '11px', color: '#FCD34D', margin: '0 0 4px 0', textTransform: 'uppercase' }}>
+            GitHub API Warning for {partialRepoErrors.length} repository(ies)
+          </p>
+          {partialRepoErrors.map((re, idx) => (
+            <p key={idx} style={{ fontFamily: 'var(--font-sans)', fontSize: '12px', color: '#fde68a', margin: 0 }}>
+              {re.repo}: {re.message}
+            </p>
+          ))}
+        </div>
+      )}
+
+      {/* ── Summary Stats Row (only when not in error/unselected state) ── */}
+      {!isLoading && !isError && canFetchPRs && (
         <div style={{ display: 'flex', gap: 12, marginBottom: 32, flexWrap: 'wrap' }}>
-          <StatPill label="Total PRs" value={pullRequests.length} color="var(--text)" />
+          <StatPill label="Total PRs" value={backendMetrics?.total ?? pullRequests.length} color="var(--text)" />
           <StatPill label="Open" value={open} color="#38BDF8" />
           <StatPill label="Merged" value={merged} color="#10B981" />
           <StatPill label="Closed" value={closed} color="#EF4444" />
           <StatPill label="AI Fix PRs" value={aiRemediations} color="#F59E0B" />
           <StatPill label="Drafts" value={drafts} color="#94A3B8" />
           <StatPill label="Merge Rate" value={`${mergeRate}%`} color={mergeRate >= 60 ? '#10B981' : mergeRate >= 30 ? '#F59E0B' : '#EF4444'} />
-          <StatPill label="Contributors" value={authors.length} color="#A78BFA" />
+          <StatPill label="Contributors" value={contributorsCount} color="#A78BFA" />
         </div>
       )}
 
@@ -507,24 +668,89 @@ export default function PullRequests() {
         )}
       </div>
 
-      {/* ── PR List ── */}
-      {isLoading || isFetching ? (
+      {/* ── PR List / States ── */}
+      {!reposLoading && repositories.length === 0 ? (
+        <div style={{ ...cardStyle, padding: '64px', textAlign: 'center' }}>
+          <GitPullRequest style={{ width: 40, height: 40, color: 'var(--text-dim)', margin: '0 auto 16px' }} />
+          <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '20px', color: 'var(--text)', marginBottom: 8 }}>
+            No Repositories Imported
+          </h3>
+          <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)', marginBottom: 20 }}>
+            Import a GitHub repository first to view live pull requests, merge rates, and AI fix PRs.
+          </p>
+          <Link
+            to="/repositories"
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: 6,
+              padding: '10px 18px', borderRadius: 8, backgroundColor: 'var(--emerald)',
+              color: '#050505', fontFamily: 'var(--font-tech)', fontSize: '12px', fontWeight: 700, textDecoration: 'none'
+            }}
+          >
+            Go to Repositories
+          </Link>
+        </div>
+      ) : reposLoading || isLoading ? (
         <div style={{ ...cardStyle, padding: '48px', textAlign: 'center' }}>
           <RefreshCw style={{ width: 24, height: 24, color: 'var(--emerald)', margin: '0 auto 12px', animation: 'spin 1s linear infinite' }} />
           <p style={{ fontFamily: 'var(--font-tech)', fontSize: '12px', color: 'var(--text-muted)' }}>
             Fetching live PR data from GitHub…
           </p>
         </div>
+      ) : isError ? (
+        <div style={{ ...cardStyle, padding: '36px', border: '1px solid rgba(239,68,68,0.45)', backgroundColor: 'rgba(239,68,68,0.08)' }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 14 }}>
+              <ShieldAlert style={{ width: 28, height: 28, color: '#EF4444', flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <span style={{ fontFamily: 'var(--font-tech)', fontSize: '10px', color: '#F87171', letterSpacing: '0.12em', textTransform: 'uppercase' }}>
+                  {(prError as any)?.code || 'GITHUB_API_ERROR'}
+                </span>
+                <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '20px', color: '#FFF', margin: '4px 0 6px 0' }}>
+                  {((prError as any)?.status === 401 || (prError as any)?.status === 403 || (prError as any)?.status === 404)
+                    ? 'GitHub Authentication or Permission Error'
+                    : (prError as any)?.status === 429
+                      ? 'GitHub API Rate Limit Reached'
+                      : 'Failed to Fetch GitHub Pull Requests'}
+                </h3>
+                <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: '#fca5a5', maxWidth: 680 }}>
+                  {(prError as Error)?.message || 'Unable to retrieve pull requests from GitHub.'}
+                </p>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button
+                onClick={() => setShowTokenPanel(true)}
+                style={{
+                  padding: '9px 16px', borderRadius: 8,
+                  backgroundColor: 'rgba(245,158,11,0.18)', border: '1px solid rgba(245,158,11,0.45)',
+                  color: '#FCD34D', fontFamily: 'var(--font-tech)', fontSize: '12px', cursor: 'pointer'
+                }}
+              >
+                Configure GitHub Token
+              </button>
+              <button
+                onClick={() => refetch()}
+                style={{
+                  padding: '9px 16px', borderRadius: 8,
+                  backgroundColor: 'rgba(239,68,68,0.2)', border: '1px solid #EF4444',
+                  color: '#FFF', fontFamily: 'var(--font-tech)', fontSize: '12px', cursor: 'pointer'
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        </div>
       ) : filtered.length === 0 ? (
         <div style={{ ...cardStyle, padding: '64px', textAlign: 'center' }}>
           <GitPullRequest style={{ width: 40, height: 40, color: 'var(--text-dim)', margin: '0 auto 16px' }} />
           <h3 style={{ fontFamily: 'var(--font-serif)', fontSize: '20px', color: 'var(--text)', marginBottom: 8 }}>
-            {pullRequests.length === 0 ? 'No pull requests found' : `No ${statusFilter !== 'all' ? statusFilter : ''} pull requests`}
+            {pullRequests.length === 0 ? 'No pull requests found on GitHub' : `No ${statusFilter !== 'all' ? statusFilter : ''} pull requests`}
           </h3>
           <p style={{ fontFamily: 'var(--font-sans)', fontSize: '13px', color: 'var(--text-muted)' }}>
             {pullRequests.length === 0
-              ? 'Import a GitHub repository and generate an AI Fix to create pull requests here.'
-              : search ? `No PRs match "${search}"` : 'Try changing the filter.'}
+              ? `GitHub returned 0 pull requests for ${selectedRepo?.fullName || 'this repository'}.`
+              : search ? `No PRs match "${search}"` : 'Try changing the status filter.'}
           </p>
         </div>
       ) : (
@@ -582,6 +808,12 @@ export default function PullRequests() {
                     {pr.draft && <span style={{ fontFamily: 'var(--font-tech)', fontSize: '9px', padding: '2px 8px', borderRadius: 999, backgroundColor: 'rgba(148,163,184,0.15)', color: '#94A3B8', border: '1px solid rgba(148,163,184,0.25)' }}>DRAFT</span>}
                   </div>
 
+                  {pr.description && (
+                    <p style={{ fontFamily: 'var(--font-sans)', fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 8px 0', lineHeight: 1.45, maxWidth: 640, overflow: 'hidden', textOverflow: 'ellipsis', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
+                      {pr.description}
+                    </p>
+                  )}
+
                   <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontFamily: 'var(--font-tech)', fontSize: '11px', color: 'var(--text-muted)' }}>
                     <span style={{ color: 'var(--emerald)', fontWeight: 500 }}>{pr.repo}</span>
                     <span>·</span>
@@ -590,7 +822,7 @@ export default function PullRequests() {
                     </span>
                     <span>·</span>
                     <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <Clock style={{ width: 11, height: 11 }} /> {pr.createdAt}
+                      <Clock style={{ width: 11, height: 11 }} /> Created {pr.createdAt}{pr.updatedAt && pr.updatedAt !== pr.createdAt ? ` · Updated ${pr.updatedAt}` : ''}
                     </span>
 
                     {(pr.head || pr.base) && (

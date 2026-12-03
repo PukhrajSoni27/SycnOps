@@ -1499,13 +1499,6 @@
 .scrollbar-hide::-webkit-scrollbar { display: none; }
 .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
 
-/* ─── Hidden utilities ─────────────────────────────────────────── */
-.hidden { display: none !important; }
-@media (min-width: 768px) {
-  .md\:flex { display: flex !important; }
-  .md\:hidden { display: none !important; }
-}
-
 /* ═══════════════════════════════════════════════════════════════════
    SUPERDESIGN LANDING PAGE STYLES (SCREENSHOT PARITY)
    ═══════════════════════════════════════════════════════════════════ */

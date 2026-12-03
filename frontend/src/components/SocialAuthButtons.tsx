@@ -4,6 +4,7 @@ import {
   signInWithPopup,
   getRedirectResult,
   onAuthStateChanged,
+  GithubAuthProvider,
   type User as FirebaseUser
 } from 'firebase/auth'
 import {
@@ -121,7 +122,7 @@ export default function SocialAuthButtons({ loading, onStart, onDone, onError, o
   }, [])
 
   // ── Helper to verify ID token on backend and establish SyncOps session ────────
-  const exchangeTokenAndLogin = async (user: FirebaseUser, provider: 'google' | 'github') => {
+  const exchangeTokenAndLogin = async (user: FirebaseUser, provider: 'google' | 'github', githubAccessToken?: string) => {
     if (isHandlingAuthRef.current) return
     isHandlingAuthRef.current = true
 
@@ -134,6 +135,7 @@ export default function SocialAuthButtons({ loading, onStart, onDone, onError, o
       const res = await socialLogin({
         provider,
         idToken,
+        ...(githubAccessToken ? { githubAccessToken } : {})
       })
 
       if (res.token) {
@@ -176,8 +178,9 @@ export default function SocialAuthButtons({ loading, onStart, onDone, onError, o
 
         const providerId = result.providerId || user.providerData?.[0]?.providerId || ''
         const provider: 'google' | 'github' = providerId.includes('github') ? 'github' : 'google'
+        const ghCred = provider === 'github' ? GithubAuthProvider.credentialFromResult(result) : null
 
-        await exchangeTokenAndLogin(user, provider)
+        await exchangeTokenAndLogin(user, provider, ghCred?.accessToken)
       })
       .catch((err) => {
         if (!isMounted) return
@@ -265,7 +268,8 @@ export default function SocialAuthButtons({ loading, onStart, onDone, onError, o
         const result = await signInWithPopup(auth, authProvider)
         if (popupTimerRef.current) clearTimeout(popupTimerRef.current)
         if (result?.user) {
-          await exchangeTokenAndLogin(result.user, provider)
+          const ghCred = provider === 'github' ? GithubAuthProvider.credentialFromResult(result) : null
+          await exchangeTokenAndLogin(result.user, provider, ghCred?.accessToken)
         } else {
           onDone()
           setActiveProvider(null)

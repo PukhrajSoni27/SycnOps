@@ -868,14 +868,17 @@ export async function createGitHubPullRequest({
       }
     } catch (pushErr) {
       const sanitizedMsg = maskSensitiveData(pushErr.message)
-      console.warn('[GitPush] Remote push notice:', sanitizedMsg)
-      // If push fails due to network / auth, raise clean error without token
-      if (pushErr.message.includes('403') || pushErr.message.includes('Authentication failed')) {
+      console.warn('[GitPush] Remote push failed:', sanitizedMsg)
+      if (pushErr.message.includes('403') || pushErr.message.includes('Authentication failed') || pushErr.message.includes('401')) {
         const err = new Error(`GitHub push rejected: Authentication failed or write access denied for ${owner}/${repoName}.`)
         err.code = 'PUSH_REJECTED'
         err.status = 403
         throw err
       }
+      const err = new Error(`Failed to push branch "${branchName}" to GitHub remote: ${sanitizedMsg}`)
+      err.code = 'PUSH_FAILED'
+      err.status = 502
+      throw err
     }
   }
 
@@ -979,20 +982,27 @@ export async function createGitHubPullRequest({
     }
   }
 
+  if (!prData || !prData.number || !prData.html_url) {
+    const err = new Error('GitHub did not confirm pull request creation (missing PR number or html_url).')
+    err.code = 'GITHUB_CONFIRMATION_MISSING'
+    err.status = 502
+    throw err
+  }
+
   // 3. Save Pull Request Record to SyncOps Storage
   const prRecord = {
     userId: String(user.id || 'anonymous'),
     repositoryId: String(repo.id),
     repoFullName: `${owner}/${repoName}`,
-    number: prData?.number || null,
-    title,
-    description,
+    number: prData.number,
+    title: prData.title || title,
+    description: prData.body ?? description,
     headBranch: branchName,
     baseBranch,
     commitSha: commitSha || null,
-    htmlUrl: prData?.html_url || `https://github.com/${owner}/${repoName}/pull/${prData?.number || 1}`,
-    status: prData?.state === 'closed' ? 'closed' : 'open',
-    draft: Boolean(prData?.draft || options.draft),
+    htmlUrl: prData.html_url,
+    status: prData.merged_at ? 'merged' : (prData.state === 'closed' ? 'closed' : 'open'),
+    draft: Boolean(prData.draft ?? options.draft),
     patchIds,
     affectedFiles,
     validationSummary: {
@@ -1054,10 +1064,17 @@ export async function syncPullRequestStatus({ repo, prRecord, token, userId }) {
       } else {
         const body = await res.json().catch(() => ({}))
         const msg = maskSensitiveData(body.message || `HTTP ${res.status}`)
-        console.warn(`[PRSync] GitHub notice for #${prRecord.number}:`, msg)
+        const err = new Error(`GitHub PR sync failed (${res.status}): ${msg}`)
+        err.status = res.status === 401 ? 401 : (res.status === 403 ? 403 : (res.status === 404 ? 404 : (res.status === 429 ? 429 : 502)))
+        err.code = res.status === 401 ? 'INVALID_GITHUB_TOKEN' : (res.status === 429 ? 'RATE_LIMITED' : 'GITHUB_SYNC_ERROR')
+        throw err
       }
     } catch (e) {
-      console.warn('[PRSync] Fetch error:', e.message)
+      if (e.status) throw e
+      const err = new Error(`Network error syncing PR #${prRecord.number} with GitHub: ${maskSensitiveData(e.message)}`)
+      err.status = e.name === 'AbortError' ? 504 : 502
+      err.code = e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR'
+      throw err
     } finally {
       clearTimeout(timer)
     }

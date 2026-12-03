@@ -38,9 +38,19 @@ import {
 
   buildAnalysis,
 
-  calculateRepositoryPipeline
+  calculateRepositoryPipeline,
+
+  fetchAllGitHubPullRequests,
+
+  computePullRequestMetrics
 
 } from './lib/github.js'
+import {
+  saveGitHubAccountToken,
+  getGitHubTokenForUser,
+  getGitHubAccountStatus,
+  deleteGitHubAccountToken
+} from './models/GitHubAccount.js'
 
 import { initFirebase, getDB, isFirestoreConnected, verifyFirebaseIdToken } from './config/firebase.js'
 
@@ -70,10 +80,17 @@ import {
 
 import { getOrGenerateTopology } from './lib/topologyScanner.js'
 import {
+  analyzeRepositoryCodeFlow,
   getCodeFlowOperations,
   getCodeFlowTrace,
-  analyzeFileAST
+  analyzeFileAST,
+  clearCodeFlowCache
 } from './lib/astFlowAnalyzer.js'
+import {
+  getCachedHealth,
+  setCachedHealth,
+  clearHealthCache
+} from './lib/repositoryHealthEngine.js'
 
 import {
 
@@ -867,7 +884,7 @@ app.post('/api/auth/social', async (req, res) => {
 
   try {
 
-    const { provider, idToken } = req.body || {}
+    const { provider, idToken, githubAccessToken } = req.body || {}
 
     if (!provider || (provider !== 'google' && provider !== 'github')) {
 
@@ -1078,6 +1095,10 @@ app.post('/api/auth/social', async (req, res) => {
 
       }
 
+      if (provider === 'github' && githubAccessToken && typeof githubAccessToken === 'string' && githubAccessToken.trim() && !isDevToken) {
+        await saveGitHubAccountToken(user.id, { accessToken: githubAccessToken.trim(), source: 'oauth' }).catch(() => {})
+      }
+
       return res.json({
 
         success: true,
@@ -1164,6 +1185,10 @@ app.post('/api/auth/social', async (req, res) => {
 
 
 
+    if (provider === 'github' && githubAccessToken && typeof githubAccessToken === 'string' && githubAccessToken.trim() && !isDevToken) {
+      await saveGitHubAccountToken(user.id, { accessToken: githubAccessToken.trim(), source: 'oauth' }).catch(() => {})
+    }
+
     return res.json({
 
       success: true,
@@ -1245,6 +1270,67 @@ app.put('/api/auth/me', requireAuth, async (req, res) => {
 
 })
 
+// ── GitHub Account Credentials (Encrypted, User-Scoped) ───
+
+app.get('/api/github/account', requireAuth, async (req, res) => {
+  try {
+    const status = await getGitHubAccountStatus(req.auth.id)
+    return res.json({ success: true, data: status })
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+app.post('/api/github/account', requireAuth, async (req, res) => {
+  try {
+    const rawToken = req.body?.token?.trim() || req.body?.accessToken?.trim()
+    if (!rawToken) {
+      return res.status(400).json({ success: false, message: 'A GitHub access token is required.' })
+    }
+
+    // Verify token against GitHub REST API before persisting
+    const ghUser = await ghFetch('/user', rawToken)
+    const status = await saveGitHubAccountToken(req.auth.id, {
+      accessToken: rawToken,
+      login: ghUser?.login || null,
+      source: 'pat'
+    })
+    clearHealthCache(req.auth.id)
+
+    return res.json({ success: true, message: `Connected GitHub account @${ghUser?.login || 'user'}.`, data: status })
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: err.code || 'GITHUB_AUTH_ERROR',
+      message: err.message || 'Could not verify GitHub token.'
+    })
+  }
+})
+
+app.delete('/api/github/account', requireAuth, async (req, res) => {
+  try {
+    await deleteGitHubAccountToken(req.auth.id)
+    clearHealthCache(req.auth.id)
+    const ws = workspace(req.auth.id)
+    for (const repo of ws.repos) {
+      delete repo.githubToken
+      delete repo.encryptedGithubToken
+    }
+    saveCachedWorkspaces()
+    if (isFirestoreConnected()) {
+      try {
+        const db = getDB()
+        if (db) {
+          await db.collection('workspaces').doc(String(req.auth.id)).set({ repos: ws.repos, initialized: true }, { merge: true }).catch(() => {})
+        }
+      } catch {}
+    }
+    return res.json({ success: true, message: 'Disconnected GitHub credentials.' })
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message })
+  }
+})
+
 
 
 // ── Repositories ──────────────────────────────────────────
@@ -1270,7 +1356,7 @@ app.post('/api/repositories/import', requireAuth, async (req, res) => {
 
   const ws = workspace(req.auth.id)
 
-  const userToken = req.body?.githubToken?.trim() || req.headers['x-github-token']
+  const userToken = req.body?.githubToken?.trim() || req.headers['x-github-token'] || await getGitHubTokenForUser(req.auth.id)
 
   const requestedVisibility = req.body?.visibility === 'private' ? 'private' : (req.body?.visibility === 'public' ? 'public' : undefined)
 
@@ -1298,11 +1384,12 @@ app.post('/api/repositories/import', requireAuth, async (req, res) => {
 
 
 
-      // Ensure repository is available locally in .repos_cache for Code Quality static analysis
+      // Ensure repository is available locally in .repos_cache isolated by owner_repo for AST/Quality analysis
 
       const reposCacheDir = path.resolve(__dirname, '.repos_cache')
 
-      const localTarget = path.resolve(reposCacheDir, parsed.repo)
+      const scopedFolder = `${parsed.owner}_${parsed.repo}`.replace(/[^a-zA-Z0-9._-]/g, '_')
+      const localTarget = path.resolve(reposCacheDir, scopedFolder)
 
       if (!fs.existsSync(localTarget)) {
 
@@ -1442,7 +1529,7 @@ app.post('/api/repositories/import', requireAuth, async (req, res) => {
 
       forks: 0,
 
-      openIssues: 2,
+      openIssues: 0,
 
       defaultBranch: 'main',
 
@@ -1454,9 +1541,9 @@ app.post('/api/repositories/import', requireAuth, async (req, res) => {
 
       topics: ['studio', 'custom'],
 
-      watchers: 1,
+      watchers: 0,
 
-      size: 1024,
+      size: 0,
 
       updatedAt: 'just now',
 
@@ -1464,25 +1551,11 @@ app.post('/api/repositories/import', requireAuth, async (req, res) => {
 
       source: 'manual',
 
-      issues: [
+      issues: [],
 
-        { id: customId + 1, number: 1, title: 'Initialize project structure and CI workflow', repo: `studio/${safeName}`, priority: 'medium', label: 'setup', state: 'open', assignee: 'you', createdAt: 'just now' },
+      pulls: [],
 
-        { id: customId + 2, number: 2, title: 'Configure unit testing and lint rules', repo: `studio/${safeName}`, priority: 'low', label: 'documentation', state: 'open', assignee: 'unassigned', createdAt: 'just now' }
-
-      ],
-
-      pulls: [
-
-        { id: customId + 10, number: 1, title: 'chore: project boilerplate setup', repo: `studio/${safeName}`, author: 'developer', status: 'open', comments: 0, createdAt: 'just now' }
-
-      ],
-
-      commits: [
-
-        { id: '1a2b3c4', fullSha: '1a2b3c4d5e6f', message: 'Initial commit', author: 'Developer', time: 'just now', date: new Date().toISOString(), repo: `studio/${safeName}` }
-
-      ]
+      commits: []
 
     }
 
@@ -1584,7 +1657,8 @@ app.get('/api/repositories/:id/details', requireAuth, async (req, res) => {
 
   try {
 
-    const data = await fetchDetails(repo.owner, repo.name, repo, repo.githubToken)
+    const token = await resolveUserGitHubToken(req, repo, req.auth.id)
+    const data = await fetchDetails(repo.owner, repo.name, repo, token)
 
     repo.issues = data.issues.map((i) => ({
 
@@ -1639,69 +1713,75 @@ app.get('/api/repositories/:id/details', requireAuth, async (req, res) => {
 
 
 
+async function computeFreshRepoAnalysis(req, repo) {
+  const userId = String(req.auth.id)
+  const token = await resolveUserGitHubToken(req, repo, userId)
+  const [latestScan, prRecords] = await Promise.all([
+    getLatestScan(repo.id, userId).catch(() => null),
+    getPullRequestsByRepo(repo.id, userId).catch(() => [])
+  ])
+  const repoDir = resolveAuthorizedRepoPath(repo)
+  const revisionKey = [
+    latestScan?.scanId || 'noscan',
+    latestScan?.createdAt || '',
+    prRecords[0]?.updatedAt || prRecords.length,
+    repo.visibility || '',
+    repo.updatedAt || '',
+    repoDir ? 'local' : 'remote',
+    Boolean(token)
+  ].join(':')
+
+  const forceRefresh = req.query?.refresh === 'true' || req.method === 'POST'
+  if (!forceRefresh) {
+    const cached = getCachedHealth(userId, repo.id, revisionKey)
+    if (cached) return cached
+  } else {
+    clearHealthCache(userId, repo.id)
+  }
+
+  const data = await buildAnalysis(
+    repo.owner || 'studio',
+    repo.name,
+    repo,
+    token,
+    { latestScan, prRecords }
+  )
+  setCachedHealth(userId, repo.id, revisionKey, data)
+  return data
+}
+
 app.get('/api/repositories/:id/analysis', requireAuth, async (req, res) => {
-
   const repo = findRepo(workspace(req.auth.id).repos, req.params.id)
-
   if (!repo) return res.status(404).json({ success: false, message: 'Repository not found.' })
 
-  if (repo.source !== 'github' || !repo.owner) {
-
-    return res.json({
-      success: true,
-      data: {
-        healthScore: 0,
-        healthTier: 'Local',
-        issueCloseRate: 0,
-        prMergeRate: 0,
-        openBugs: 0,
-        securityIssues: 0,
-        perfIssues: 0,
-        docIssues: 0,
-        openFeatureRequests: 0,
-        staleIssues: 0,
-        oldBugs: 0,
-        totalOpenIssues: 0,
-        totalClosedIssues: 0,
-        openPRs: 0,
-        mergedPRs: 0,
-        closedPRs: 0,
-        draftPRs: 0,
-        stalePRs: 0,
-        recentCommits7d: 0,
-        recentCommits30d: 0,
-        totalReleases: 0,
-        watchersCount: 0,
-        branchCount: 1,
-        langBreakdown: [],
-        bugs: [],
-        securityIssuesList: [],
-        perfIssuesList: [],
-        stalePRsList: [],
-        staleIssuesList: [],
-        featureRequests: [],
-        findings: [],
-        recommendations: [],
-        insights: ['Import a GitHub repository to analyze it.'],
-        recentCommits: [],
-        summary: { criticalFindings: 0, highFindings: 0, mediumFindings: 0, lowFindings: 0 }
-      }
+  try {
+    const data = await computeFreshRepoAnalysis(req, repo)
+    return res.json({ success: true, data })
+  } catch (err) {
+    return res.status(err.status || 500).json({
+      success: false,
+      error: err.code || 'ANALYSIS_ERROR',
+      apiErrors: err.apiErrors || null,
+      message: err.message
     })
-
   }
+})
+
+app.post('/api/repositories/:id/analysis/refresh', requireAuth, async (req, res) => {
+  const repo = findRepo(workspace(req.auth.id).repos, req.params.id)
+  if (!repo) return res.status(404).json({ success: false, message: 'Repository not found.' })
 
   try {
-
-    const data = await buildAnalysis(repo.owner, repo.name, repo, repo.githubToken)
-
-    return res.json({ success: true, data })
-
+    const data = await computeFreshRepoAnalysis(req, repo)
+    return res.json({ success: true, message: 'Repository health metrics refreshed.', data })
   } catch (err) {
-
-    return res.status(500).json({ success: false, message: err.message })
-
+    return res.status(err.status || 500).json({
+      success: false,
+      error: err.code || 'ANALYSIS_ERROR',
+      apiErrors: err.apiErrors || null,
+      message: err.message
+    })
   }
-
 })
 
 
@@ -1715,6 +1795,9 @@ app.delete('/api/repositories/all', requireAuth, async (req, res) => {
     ws.repos = []
 
     ws.pipelines = []
+
+    clearCodeFlowCache(req.auth.id)
+    clearHealthCache(req.auth.id)
 
     saveCachedWorkspaces()
 
@@ -1819,6 +1902,10 @@ app.delete('/api/repositories/:id', requireAuth, async (req, res) => {
     const numId = Number(idParam)
 
     const removedRepo = ws.repos.find((r) => r.id === numId || String(r.id) === idParam || r.name === idParam || r.fullName === idParam)
+    if (removedRepo) {
+      clearCodeFlowCache(req.auth.id, String(removedRepo.id))
+      clearHealthCache(req.auth.id, String(removedRepo.id))
+    }
 
 
 
@@ -1882,38 +1969,75 @@ app.delete('/api/repositories/:id', requireAuth, async (req, res) => {
 
 // ── Live GitHub data fetchers ─────────────────────────────
 
+async function resolveUserGitHubToken(req, repo, userId) {
+  const explicit = req?.headers?.['x-github-token'] || req?.query?.token || req?.body?.githubToken
+  if (explicit && typeof explicit === 'string' && explicit.trim()) return explicit.trim()
+  const repoToken = decryptToken(repo?.githubToken || repo?.encryptedGithubToken)
+  if (repoToken && typeof repoToken === 'string' && repoToken.trim()) return repoToken.trim()
+  const accountToken = await getGitHubTokenForUser(userId)
+  if (accountToken && typeof accountToken === 'string' && accountToken.trim()) return accountToken.trim()
+  return process.env.GITHUB_TOKEN?.trim() || null
+}
+
 // Fetch live commits, PRs and issues for all repos in workspace
-async function fetchLiveRepoData(repos, explicitToken = null) {
+async function fetchLiveRepoData(repos, explicitToken = null, userId = null) {
+  const userAccountToken = userId ? await getGitHubTokenForUser(userId).catch(() => null) : null
   const githubRepos = repos.filter((r) => r.source === 'github' || (r.owner && r.name && r.owner !== 'studio'))
   const results = await Promise.all(
     githubRepos.map(async (repo) => {
-      try {
-        const token = decryptToken(explicitToken || repo.githubToken || repo.encryptedGithubToken)
-        let prError = null
-        const [commitsRaw, pullsRaw, issuesRaw] = await Promise.all([
-          ghFetch(`/repos/${repo.owner}/${repo.name}/commits?per_page=100`, token).catch(() => []),
-          ghFetch(`/repos/${repo.owner}/${repo.name}/pulls?state=all&per_page=100`, token).catch((e) => {
-            prError = e.message || 'GitHub API permission or rate limit issue'
-            return []
-          }),
-          ghFetch(`/repos/${repo.owner}/${repo.name}/issues?state=all&per_page=100`, token).catch(() => [])
-        ])
+      const token = decryptToken(explicitToken || repo.githubToken || repo.encryptedGithubToken) || userAccountToken || process.env.GITHUB_TOKEN?.trim() || null
+      let prError = null
+      let commits = []
+      let pulls = []
+      let issues = []
 
-        const commits = (Array.isArray(commitsRaw) ? commitsRaw : []).map((c) => mapCommit(c, repo.fullName))
-        const pulls = (Array.isArray(pullsRaw) ? pullsRaw : []).map((p) => mapPR(p, repo.fullName))
-        const issues = (Array.isArray(issuesRaw) ? issuesRaw : [])
+      if (repo.visibility === 'private' && !token) {
+        return {
+          repo,
+          commits: [],
+          pulls: [],
+          issues: [],
+          prError: {
+            code: 'INVALID_GITHUB_TOKEN',
+            status: 401,
+            message: `GitHub authentication required to access private repository "${repo.fullName || repo.name}". Connect your GitHub account or Personal Access Token.`,
+            repo: repo.fullName || repo.name
+          }
+        }
+      }
+
+      const [commitsResult, pullsResult, issuesResult] = await Promise.allSettled([
+        ghFetch(`/repos/${repo.owner}/${repo.name}/commits?per_page=100`, token),
+        fetchAllGitHubPullRequests(repo.owner, repo.name, token),
+        ghFetch(`/repos/${repo.owner}/${repo.name}/issues?state=all&per_page=100`, token)
+      ])
+
+      if (commitsResult.status === 'fulfilled' && Array.isArray(commitsResult.value)) {
+        commits = commitsResult.value.map((c) => mapCommit(c, repo.fullName))
+        repo.commits = commits
+      }
+
+      if (pullsResult.status === 'fulfilled' && Array.isArray(pullsResult.value)) {
+        pulls = pullsResult.value
+        repo.pulls = pulls
+      } else if (pullsResult.status === 'rejected') {
+        const err = pullsResult.reason
+        prError = {
+          code: err?.code || 'GITHUB_API_ERROR',
+          status: err?.status || 502,
+          message: err?.message || 'Failed to fetch pull requests from GitHub.',
+          repo: repo.fullName || repo.name
+        }
+      }
+
+      if (issuesResult.status === 'fulfilled' && Array.isArray(issuesResult.value)) {
+        issues = issuesResult.value
           .filter((i) => !i.pull_request)
           .map((i) => mapIssue(i, repo.fullName))
-
-        // Update cache in memory so repo detail page also benefits
-        repo.commits = commits
-        repo.pulls = pulls
         repo.issues = issues
-
-        return { repo, commits, pulls, issues, prError }
-      } catch (err) {
-        return { repo, commits: repo.commits || [], pulls: repo.pulls || [], issues: repo.issues || [], prError: err.message }
       }
+
+      return { repo, commits, pulls, issues, prError }
     })
   )
   return results
@@ -1931,19 +2055,55 @@ app.get('/api/pull-requests', requireAuth, async (req, res) => {
     if (targetRepoId && targetRepoId !== 'all') {
       const found = findRepo(repos, targetRepoId)
       if (!found) {
-        return res.status(404).json({ success: false, message: `Repository "${targetRepoId}" not found in your workspace.` })
+        return res.status(404).json({
+          success: false,
+          error: 'REPO_NOT_FOUND',
+          message: `Repository "${targetRepoId}" not found in your workspace.`
+        })
       }
       filteredRepos = [found]
     }
 
-    const results = filteredRepos.length > 0 ? await fetchLiveRepoData(filteredRepos, explicitToken).catch(() => []) : []
+    const githubTargets = filteredRepos.filter((r) => r.source === 'github' || (r.owner && r.name && r.owner !== 'studio'))
+    const results = githubTargets.length > 0
+      ? await fetchLiveRepoData(githubTargets, explicitToken, req.auth.id)
+      : []
+
+    const repoErrors = results.filter((r) => r.prError).map((r) => r.prError)
+    const firstError = repoErrors[0] || null
+
+    // Never hide a failed GitHub API request behind an empty PR list when targeting a GitHub repository
+    if (targetRepoId && targetRepoId !== 'all' && githubTargets.length > 0 && firstError) {
+      return res.status(firstError.status || 502).json({
+        success: false,
+        error: firstError.code,
+        message: firstError.message,
+        githubError: firstError,
+        repoErrors,
+        data: [],
+        metrics: computePullRequestMetrics([])
+      })
+    }
+
     const allPulls = results.flatMap((r) => r.pulls || [])
-    const githubError = results.find((r) => r.prError)?.prError || null
 
     // Merge with stored SyncOps AI Fix pull request records
     const syncOpsPRs = targetRepoId && targetRepoId !== 'all'
       ? await getPullRequestsByRepo(filteredRepos[0].id, req.auth.id).catch(() => [])
       : await getAllPullRequestsForUser(req.auth.id).catch(() => [])
+
+    // If querying all repos and every GitHub repo failed with no SyncOps PR records to show, surface the error
+    if ((!targetRepoId || targetRepoId === 'all') && githubTargets.length > 0 && repoErrors.length === githubTargets.length && syncOpsPRs.length === 0) {
+      return res.status(firstError.status || 502).json({
+        success: false,
+        error: firstError.code,
+        message: firstError.message,
+        githubError: firstError,
+        repoErrors,
+        data: [],
+        metrics: computePullRequestMetrics([])
+      })
+    }
 
     const prMap = new Map()
 
@@ -1961,22 +2121,31 @@ app.get('/api/pull-requests', requireAuth, async (req, res) => {
           prId: pr.id,
           aiFix: true,
           status: pr.status || existing.status,
+          merged: existing.merged || pr.status === 'merged',
           patchIds: pr.patchIds,
           validationSummary: pr.validationSummary,
           htmlUrl: pr.htmlUrl || existing.htmlUrl
         })
       } else {
+        const isMerged = pr.status === 'merged' || Boolean(pr.mergedAt)
         prMap.set(key, {
           id: pr.number || pr.id,
           prId: pr.id,
           number: pr.number,
           title: pr.title,
+          description: pr.description || '',
           repo: pr.repoFullName,
           author: 'SyncOps AI Assistant',
           status: pr.status || 'open',
+          state: isMerged || pr.status === 'closed' ? 'closed' : 'open',
+          merged: isMerged,
           comments: 0,
           createdAt: pr.createdAt,
           createdAtRaw: pr.createdAt,
+          updatedAt: pr.updatedAt || pr.createdAt,
+          updatedAtRaw: pr.updatedAt || pr.createdAt,
+          mergedAt: pr.mergedAt || null,
+          closedAt: pr.closedAt || null,
           htmlUrl: pr.htmlUrl,
           draft: Boolean(pr.draft),
           head: pr.headBranch,
@@ -1990,9 +2159,21 @@ app.get('/api/pull-requests', requireAuth, async (req, res) => {
     }
 
     const mergedPulls = Array.from(prMap.values())
-    res.json({ success: true, count: mergedPulls.length, data: mergedPulls, githubError })
+    const metrics = computePullRequestMetrics(mergedPulls)
+    res.json({
+      success: true,
+      count: mergedPulls.length,
+      data: mergedPulls,
+      metrics,
+      githubError: firstError ? firstError.message : null,
+      repoErrors
+    })
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message })
+    res.status(err.status || 500).json({
+      success: false,
+      error: err.code || 'PULL_REQUESTS_ERROR',
+      message: err.message
+    })
   }
 })
 
@@ -2012,7 +2193,7 @@ app.get('/api/issues', requireAuth, async (req, res) => {
 
     if (filteredRepos.length === 0) return res.json({ success: true, count: 0, data: [] })
 
-    const results = await fetchLiveRepoData(filteredRepos)
+    const results = await fetchLiveRepoData(filteredRepos, req.headers['x-github-token'], req.auth.id)
     const allIssuesList = results.flatMap((r) => r.issues)
 
     res.json({ success: true, count: allIssuesList.length, data: allIssuesList })
@@ -2043,7 +2224,7 @@ app.get('/api/analytics', requireAuth, async (req, res) => {
       })
     }
 
-    const results = await fetchLiveRepoData(filteredRepos)
+    const results = await fetchLiveRepoData(filteredRepos, req.headers['x-github-token'], req.auth.id)
     const commits = results.flatMap((r) => r.commits).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0))
     const pulls = results.flatMap((r) => r.pulls)
     const issues = results.flatMap((r) => r.issues)
@@ -2103,7 +2284,7 @@ app.get('/api/dashboard', requireAuth, async (req, res) => {
       if (found) filteredRepos = [found]
     }
 
-    const results = await fetchLiveRepoData(filteredRepos)
+    const results = await fetchLiveRepoData(filteredRepos, req.headers['x-github-token'], req.auth.id)
     const allPulls = results.flatMap((r) => r.pulls)
     const allIssuesList = results.flatMap((r) => r.issues)
     const allCommits = results.flatMap((r) => r.commits).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0)).slice(0, 8)
@@ -2595,7 +2776,10 @@ app.get('/api/file-flow/file-details', requireAuth, async (req, res) => {
     const rawTarget = req.query?.repoId || req.query?.projectId
     const ws = workspace(req.auth.id)
     const repo = rawTarget ? findRepo(ws.repos, rawTarget) : (ws.repos[0] || null)
-    const repoDir = repo ? resolveAuthorizedRepoPath(repo) : null
+    if (!repo) {
+      return res.status(404).json({ success: false, message: 'Repository not found in your authorized workspace.' })
+    }
+    const repoDir = resolveAuthorizedRepoPath(repo)
     const details = getFileDetails(filePath, repoDir)
     return res.json({ success: true, data: details })
   } catch (err) {
@@ -2626,15 +2810,63 @@ app.get('/api/file-flow/paths', requireAuth, async (req, res) => {
 
 // ── Code Flow AST Trace Endpoints ──────────────────────────────
 
+function resolveStrictCodeFlowRepo(userId, rawRepoId) {
+  if (!rawRepoId || !String(rawRepoId).trim()) {
+    const err = new Error('Query parameter "repoId" is required for Code Flow analysis.')
+    err.status = 400
+    err.code = 'REPO_ID_REQUIRED'
+    throw err
+  }
+  const ws = workspace(userId)
+  const repo = findRepo(ws.repos, rawRepoId)
+  if (!repo) {
+    const err = new Error(`Repository "${rawRepoId}" not found in your authorized workspace.`)
+    err.status = 404
+    err.code = 'REPO_NOT_FOUND'
+    throw err
+  }
+  const repoDir = resolveAuthorizedRepoPath(repo)
+  if (!repoDir) {
+    const err = new Error(`Local source files not found for repository "${repo.fullName || repo.name}". Re-import the repository to clone its files.`)
+    err.status = 404
+    err.code = 'REPO_FILES_UNAVAILABLE'
+    throw err
+  }
+  return { ws, repo, repoDir }
+}
+
+app.get('/api/code-flow/graph', requireAuth, async (req, res) => {
+  try {
+    const rawRepoId = req.query?.repoId || req.query?.projectId
+    const force = req.query?.refresh === 'true'
+    const { repo, repoDir } = resolveStrictCodeFlowRepo(req.auth.id, rawRepoId)
+    const data = await analyzeRepositoryCodeFlow(repo, req.auth.id, repoDir, { force })
+    return res.json({ success: true, data })
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, error: err.code || 'CODE_FLOW_ERROR', message: err.message })
+  }
+})
+
+app.post('/api/code-flow/scan', requireAuth, async (req, res) => {
+  try {
+    const rawRepoId = req.body?.repoId || req.query?.repoId || req.query?.projectId
+    const { repo, repoDir } = resolveStrictCodeFlowRepo(req.auth.id, rawRepoId)
+    clearCodeFlowCache(req.auth.id, String(repo.id))
+    const data = await analyzeRepositoryCodeFlow(repo, req.auth.id, repoDir, { force: true })
+    return res.json({ success: true, data })
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, error: err.code || 'CODE_FLOW_ERROR', message: err.message })
+  }
+})
+
 app.get('/api/code-flow/operations', requireAuth, async (req, res) => {
   try {
-    const ws = workspace(req.auth.id)
-    const targetRepo = req.query?.repoId ? findRepo(ws.repos, req.query.repoId) : (ws.repos[0] || null)
-    const repoDir = targetRepo ? resolveAuthorizedRepoPath(targetRepo) : null
-    const operations = await getCodeFlowOperations(targetRepo, req.auth.id, repoDir)
+    const rawRepoId = req.query?.repoId || req.query?.projectId
+    const { repo, repoDir } = resolveStrictCodeFlowRepo(req.auth.id, rawRepoId)
+    const operations = await getCodeFlowOperations(repo, req.auth.id, repoDir)
     return res.json({ success: true, count: operations.length, data: operations })
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message })
+    return res.status(err.status || 500).json({ success: false, error: err.code || 'CODE_FLOW_ERROR', message: err.message })
   }
 })
 
@@ -2642,16 +2874,17 @@ app.get('/api/code-flow/trace', requireAuth, async (req, res) => {
   try {
     const operation = req.query?.operation
     if (!operation) {
-      return res.status(400).json({ success: false, message: 'Query parameter "operation" is required.' })
+      return res.status(400).json({ success: false, error: 'OPERATION_REQUIRED', message: 'Query parameter "operation" is required.' })
     }
-    const { repo, repoDir } = resolveWorkspaceRepoContext(req.auth.id, req.query?.repoId)
+    const rawRepoId = req.query?.repoId || req.query?.projectId
+    const { repo, repoDir } = resolveStrictCodeFlowRepo(req.auth.id, rawRepoId)
     const trace = await getCodeFlowTrace(operation, repo, req.auth.id, repoDir)
     if (!trace) {
-      return res.status(404).json({ success: false, message: `Operation "${operation}" not found` })
+      return res.status(404).json({ success: false, error: 'OPERATION_NOT_FOUND', message: `Operation "${operation}" not found in repository "${repo.fullName || repo.name}".` })
     }
     return res.json({ success: true, data: trace })
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message })
+    return res.status(err.status || 500).json({ success: false, error: err.code || 'CODE_FLOW_ERROR', message: err.message })
   }
 })
 
@@ -2863,23 +3096,23 @@ function resolveAuthorizedRepoPath(repo) {
 
   if (repo.path) candidates.push(repo.path)
 
-  if (repo.name) {
-
-    candidates.push(path.resolve(reposCacheDir, repo.name))
-
-  }
-
   if (repo.fullName) {
 
     const parts = repo.fullName.split('/')
 
     if (parts.length === 2) {
 
-      candidates.push(path.resolve(reposCacheDir, parts[1]))
-
       candidates.push(path.resolve(reposCacheDir, repo.fullName.replace(/\//g, '_')))
 
+      candidates.push(path.resolve(reposCacheDir, parts[1]))
+
     }
+
+  }
+
+  if (repo.name) {
+
+    candidates.push(path.resolve(reposCacheDir, repo.name))
 
   }
 
@@ -3041,6 +3274,7 @@ app.post('/api/repositories/:id/code-quality/scan', requireAuth, async (req, res
           repoFullName: repo.fullName
 
         })
+        clearHealthCache(String(req.auth.id), repoIdStr)
 
 
 
@@ -3174,6 +3408,7 @@ app.post('/api/repositories/:id/code-quality/scan', requireAuth, async (req, res
             repoFullName: repo.fullName
 
           })
+          clearHealthCache(String(job.userId), repoIdStr)
 
 
 
@@ -4688,7 +4923,7 @@ app.post('/api/repositories/:id/pull-requests/create', requireAuth, async (req, 
     })
 
     // 6. Push and create GitHub Pull Request
-    const token = decryptToken(customToken || req.headers['x-github-token'] || repo.githubToken || repo.encryptedGithubToken)
+    const token = await resolveUserGitHubToken(req, repo, req.auth.id)
     const prRecord = await createGitHubPullRequest({
       repo,
       repoDir: resolvedRepoDir,
@@ -4780,7 +5015,7 @@ app.post('/api/repositories/:id/pull-requests/:prId/sync', requireAuth, async (r
       return res.status(404).json({ success: false, message: `Pull Request "${req.params.prId}" not found or unauthorized.` })
     }
 
-    const token = decryptToken(req.body?.githubToken || req.headers['x-github-token'] || repo.githubToken || repo.encryptedGithubToken)
+    const token = await resolveUserGitHubToken(req, repo, req.auth.id)
     const synced = await syncPullRequestStatus({
       repo,
       prRecord: pr,
@@ -4794,7 +5029,11 @@ app.post('/api/repositories/:id/pull-requests/:prId/sync', requireAuth, async (r
       data: synced
     })
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message })
+    return res.status(err.status || 500).json({
+      success: false,
+      error: err.code || 'PR_SYNC_ERROR',
+      message: err.message
+    })
   }
 })
 

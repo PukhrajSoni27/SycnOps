@@ -67,3 +67,5 @@ backend/.repos_cache/
 backend/.patch_backups/
 .ai_patches_cache.json
 backend/.ai_patches_cache.json
+.github_accounts_cache.json
+backend/.github_accounts_cache.json

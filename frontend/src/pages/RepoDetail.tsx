@@ -21,6 +21,11 @@ export default function RepoDetail() {
   }, [repoId, selectedRepoId, setSelectedRepoId])
 
   useEffect(() => {
+    setDetail(null)
+    setAnalysis(null)
+    setError('')
+    setLoading(true)
+    setAnalysisLoading(true)
     async function load() {
       try {
         const json = await apiGet(`/repositories/${repoId}/details`)
@@ -77,7 +82,8 @@ export default function RepoDetail() {
     Makefile: '#427819', Dockerfile: '#384D54', Starlark: '#76D275'
   }
 
-  const healthColor = (analysis?.healthScore ?? 0) >= 75 ? '#10B981' : (analysis?.healthScore ?? 0) >= 50 ? '#F59E0B' : '#EF4444'
+  const healthScoreVal = analysis?.healthScore ?? null
+  const healthColor = healthScoreVal === null ? '#94A3B8' : healthScoreVal >= 80 ? '#10B981' : healthScoreVal >= 70 ? '#F59E0B' : '#EF4444'
 
   return (
     <div style={{ maxWidth: 1100, margin: '0 auto' }}>
@@ -158,21 +164,25 @@ export default function RepoDetail() {
         <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 18, padding: 24, textAlign: 'center' }}>
           <p style={{ fontFamily: 'var(--font-tech)', fontSize: 10, letterSpacing: '.15em', color: 'var(--text-muted)', marginBottom: 8 }}>HEALTH SCORE</p>
           <div style={{ fontSize: 48, fontFamily: 'var(--font-serif)', fontWeight: 300, color: healthColor }}>
-            {analysisLoading ? '...' : `${analysis?.healthScore ?? '—'}`}<span style={{ fontSize: 20 }}>%</span>
+            {analysisLoading ? '...' : (analysis?.healthScore !== null && analysis?.healthScore !== undefined ? `${analysis.healthScore}` : 'N/A')}
+            {!analysisLoading && analysis?.healthScore !== null && analysis?.healthScore !== undefined && <span style={{ fontSize: 20 }}>%</span>}
           </div>
+          {!analysisLoading && analysis?.healthGrade && (
+            <p style={{ fontFamily: 'var(--font-tech)', fontSize: 10, color: healthColor, marginTop: 4 }}>GRADE {analysis.healthGrade} · {(analysis.healthTier || '').toUpperCase()}</p>
+          )}
         </div>
         <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 18, padding: 24 }}>
           <p style={{ fontFamily: 'var(--font-tech)', fontSize: 10, letterSpacing: '.15em', color: 'var(--text-muted)', marginBottom: 8 }}>BUG TRACKER</p>
-          <div style={{ fontSize: 32, fontFamily: 'var(--font-serif)', fontWeight: 300, color: '#EF4444' }}>{analysisLoading ? '...' : analysis?.openBugs ?? 0}</div>
+          <div style={{ fontSize: 32, fontFamily: 'var(--font-serif)', fontWeight: 300, color: '#EF4444' }}>{analysisLoading ? '...' : (analysis?.openBugs ?? 'N/A')}</div>
           <p style={{ fontFamily: 'var(--font-tech)', fontSize: 10, color: 'var(--text-muted)', marginTop: 4 }}>OPEN BUGS</p>
         </div>
         <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 18, padding: 24 }}>
           <p style={{ fontFamily: 'var(--font-tech)', fontSize: 10, letterSpacing: '.15em', color: 'var(--text-muted)', marginBottom: 8 }}>ISSUE CLOSE RATE</p>
-          <div style={{ fontSize: 32, fontFamily: 'var(--font-serif)', fontWeight: 300, color: 'var(--text)' }}>{analysisLoading ? '...' : `${analysis?.issueCloseRate ?? 0}%`}</div>
+          <div style={{ fontSize: 32, fontFamily: 'var(--font-serif)', fontWeight: 300, color: 'var(--text)' }}>{analysisLoading ? '...' : (analysis?.issueCloseRate !== null && analysis?.issueCloseRate !== undefined ? `${analysis.issueCloseRate}%` : 'N/A')}</div>
         </div>
         <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 18, padding: 24 }}>
           <p style={{ fontFamily: 'var(--font-tech)', fontSize: 10, letterSpacing: '.15em', color: 'var(--text-muted)', marginBottom: 8 }}>PR MERGE RATE</p>
-          <div style={{ fontSize: 32, fontFamily: 'var(--font-serif)', fontWeight: 300, color: '#38BDF8' }}>{analysisLoading ? '...' : `${analysis?.prMergeRate ?? 0}%`}</div>
+          <div style={{ fontSize: 32, fontFamily: 'var(--font-serif)', fontWeight: 300, color: '#38BDF8' }}>{analysisLoading ? '...' : (analysis?.prMergeRate !== null && analysis?.prMergeRate !== undefined ? `${analysis.prMergeRate}%` : 'N/A')}</div>
         </div>
       </div>
 

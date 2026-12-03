@@ -154,11 +154,13 @@ ${untrustedBlock}
 
 Remember: Return valid JSON matching the required schema.`
 
-  // 4. Initialize client and execute with timeout geminni api call
+  // 4. Initialize client and execute with timeout 
+  // geminni api call
   const ai = new GoogleGenAI({ apiKey })
 
   const callPromise = (async () => {
     try {
+      //geminni api calls
       const response = await ai.models.generateContent({
         model,
         contents: userPrompt,

@@ -13,7 +13,10 @@ interface RepositoryContextType {
   refetchRepositories: () => Promise<any>
 }
 
-const RepositoryContext = createContext<RepositoryContextType | undefined>(undefined)
+const CONTEXT_GLOBAL_KEY = '__SYCNOPS_REPOSITORY_CONTEXT__'
+const RepositoryContext: React.Context<RepositoryContextType | undefined> =
+  (globalThis as any)[CONTEXT_GLOBAL_KEY] ||
+  ((globalThis as any)[CONTEXT_GLOBAL_KEY] = createContext<RepositoryContextType | undefined>(undefined))
 
 const STORAGE_KEY = 'syncops_selected_repo_id'
 

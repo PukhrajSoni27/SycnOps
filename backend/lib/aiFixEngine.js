@@ -281,11 +281,12 @@ ${currentContent}
 <<<END_UNTRUSTED_FIX_CONTEXT>>>`
 
     const userPrompt = `Generate a surgical patch in JSON format to resolve the finding above:\n\n${untrustedBlock}`
-
+    //geminnin api calls
     const ai = new GoogleGenAI({ apiKey })
 
     const callPromise = (async () => {
       try {
+        // geminni api calls
         const response = await ai.models.generateContent({
           model,
           contents: userPrompt,

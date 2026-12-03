@@ -1,12 +1,12 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { apiGet } from '@/services/api'
+import { apiGet, apiPost } from '@/services/api'
 import { useRepositoryContext } from '@/context/RepositoryContext'
 import {
   ArrowLeft, ExternalLink, Shield, AlertTriangle, Bug, Zap, BookOpen,
   GitBranch, GitPullRequest, Users, Clock, Star, GitFork, Package,
   Activity, TrendingUp, CheckCircle, XCircle, AlertCircle, Tag,
-  Lock, Globe, Loader2, Download, Workflow
+  Lock, Globe, Loader2, Download, Workflow, RefreshCw
 } from 'lucide-react'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -18,27 +18,54 @@ interface Finding {
   detail: string
 }
 
+interface HealthDimension {
+  key: string
+  label: string
+  weight: number
+  effectiveWeight?: number
+  available: boolean
+  score: number | null
+  source: string
+  formula?: string
+  reason?: string
+}
+
 interface AnalysisData {
-  healthScore: number
+  healthScore: number | null
+  healthGrade?: string | null
   healthTier: string
-  issueCloseRate: number
-  prMergeRate: number
-  openBugs: number
-  securityIssues: number
-  perfIssues: number
-  docIssues: number
-  openFeatureRequests: number
-  staleIssues: number
-  oldBugs: number
-  totalOpenIssues: number
-  totalClosedIssues: number
-  openPRs: number
-  mergedPRs: number
-  closedPRs: number
-  draftPRs: number
-  stalePRs: number
-  recentCommits7d: number
-  recentCommits30d: number
+  healthStatus?: 'computed' | 'partial' | 'insufficient_data' | 'error'
+  healthBreakdown?: {
+    healthScore: number | null
+    grade: string | null
+    tier?: string
+    healthTier: string
+    healthStatus: string
+    availableWeight: number
+    availableDimensionsCount: number
+    totalDimensionsCount: number
+    dimensions: Record<string, HealthDimension>
+    gradeRanges?: Array<{ grade: string; min: number; max: number; tier: string }>
+    calculatedAt: string
+  }
+  issueCloseRate: number | null
+  prMergeRate: number | null
+  openBugs: number | null
+  securityIssues: number | null
+  perfIssues: number | null
+  docIssues: number | null
+  openFeatureRequests: number | null
+  staleIssues: number | null
+  oldBugs: number | null
+  totalOpenIssues: number | null
+  totalClosedIssues: number | null
+  openPRs: number | null
+  mergedPRs: number | null
+  closedPRs: number | null
+  draftPRs: number | null
+  stalePRs: number | null
+  recentCommits7d: number | null
+  recentCommits30d: number | null
   daysSinceCommit: number | null
   lastCommitDate: string | null
   recentAuthors: string[]
@@ -52,19 +79,19 @@ interface AnalysisData {
   isForked: boolean
   repoSize: number
   defaultBranch: string
-  openIssuesCount: number
-  watchersCount: number
+  openIssuesCount: number | null
+  watchersCount: number | null
   latestRelease: { tagName: string; name: string; publishedAt: string; htmlUrl: string; prerelease: boolean } | null
   daysSinceRelease: number | null
-  totalReleases: number
-  preReleases: number
+  totalReleases: number | null
+  preReleases: number | null
   topContributor: { login: string; avatar: string; contributions: number; pct: number } | null
   contributorsCount: number
   busFactor: string
   bussFactorPct: number
   primaryLang: string
   langBreakdown: Array<{ lang: string; bytes: number; pct: number }>
-  branchCount: number
+  branchCount: number | null
   bugs: Array<{ number: number; title: string; htmlUrl: string; labels: Array<{ name: string; color: string }>; body: string; createdAt: string; user: string; avatar: string; daysOld: number; isOld: boolean; comments: number }>
   securityIssuesList: Array<{ number: number; title: string; htmlUrl: string; labels: string[]; createdAt: string; user: string; daysOld: number }>
   perfIssuesList: Array<{ number: number; title: string; htmlUrl: string; labels: string[]; createdAt: string; user: string }>
@@ -76,6 +103,18 @@ interface AnalysisData {
   recommendations: Array<{ priority: string; text: string }>
   insights: string[]
   summary: { criticalFindings: number; highFindings: number; mediumFindings: number; lowFindings: number }
+  freshness?: {
+    cached: boolean
+    cacheHit: boolean
+    calculatedAt: string
+    lastScanAt: string | null
+    isScanOutdated: boolean
+    scanSource?: string
+    staleThresholdDays: number
+    commitsWindowDays: number
+  }
+  unavailableMetrics?: Array<{ metric: string; reason: string }>
+  apiErrors?: Record<string, { status: number; code: string; message: string }> | null
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -124,37 +163,50 @@ function AnimatedNumber({ value, suffix = '' }: { value: number; suffix?: string
 }
 
 // ─── Circular Health Gauge ────────────────────────────────────────────────────
-function HealthGauge({ score }: { score: number }) {
+function getHealthColor(score: number | null) {
+  if (score === null || Number.isNaN(score)) return '#94A3B8'
+  if (score >= 90) return '#10B981'
+  if (score >= 80) return '#34D399'
+  if (score >= 70) return '#F59E0B'
+  if (score >= 60) return '#F97316'
+  return '#EF4444'
+}
+
+function HealthGauge({ score, grade }: { score: number | null; grade?: string | null }) {
   const radius = 56
   const circ = 2 * Math.PI * radius
   const [progress, setProgress] = useState(0)
 
   useEffect(() => {
-    const t = setTimeout(() => setProgress(score), 300)
+    const t = setTimeout(() => setProgress(score ?? 0), 300)
     return () => clearTimeout(t)
   }, [score])
 
-  const color = score >= 80 ? '#10B981' : score >= 65 ? '#F59E0B' : score >= 45 ? '#F97316' : '#EF4444'
+  const color = getHealthColor(score)
   const offset = circ - (progress / 100) * circ
 
   return (
     <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', width: 140, height: 140 }}>
       <svg width={140} height={140} style={{ transform: 'rotate(-90deg)', position: 'absolute' }}>
         <circle cx={70} cy={70} r={radius} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth={12} />
-        <circle
-          cx={70} cy={70} r={radius} fill="none"
-          stroke={color} strokeWidth={12}
-          strokeDasharray={circ}
-          strokeDashoffset={offset}
-          strokeLinecap="round"
-          style={{ transition: 'stroke-dashoffset 1.4s cubic-bezier(0.22,1,0.36,1)', filter: `drop-shadow(0 0 8px ${color}66)` }}
-        />
+        {score !== null && (
+          <circle
+            cx={70} cy={70} r={radius} fill="none"
+            stroke={color} strokeWidth={12}
+            strokeDasharray={circ}
+            strokeDashoffset={offset}
+            strokeLinecap="round"
+            style={{ transition: 'stroke-dashoffset 1.4s cubic-bezier(0.22,1,0.36,1)', filter: `drop-shadow(0 0 8px ${color}66)` }}
+          />
+        )}
       </svg>
       <div style={{ textAlign: 'center', zIndex: 1 }}>
-        <div style={{ fontFamily: 'var(--font-serif)', fontSize: 36, fontWeight: 300, color, lineHeight: 1 }}>
-          {score}
+        <div style={{ fontFamily: 'var(--font-serif)', fontSize: score !== null ? 36 : 26, fontWeight: 300, color, lineHeight: 1 }}>
+          {score !== null ? score : 'N/A'}
         </div>
-        <div style={{ fontFamily: 'var(--font-tech)', fontSize: 9, color: 'var(--text-muted)', letterSpacing: '.15em', marginTop: 2 }}>HEALTH</div>
+        <div style={{ fontFamily: 'var(--font-tech)', fontSize: 9, color: 'var(--text-muted)', letterSpacing: '.15em', marginTop: 2 }}>
+          {grade ? `GRADE ${grade}` : 'HEALTH'}
+        </div>
       </div>
     </div>
   )
@@ -220,7 +272,8 @@ function BugRow({ bug }: { bug: AnalysisData['bugs'][0] }) {
 // ─── Download Report Generator ───────────────────────────────────────────────
 function generateReportHTML(repo: any, a: AnalysisData): string {
   const now = new Date().toLocaleString()
-  const healthColor = a.healthScore >= 80 ? '#10B981' : a.healthScore >= 65 ? '#F59E0B' : a.healthScore >= 45 ? '#F97316' : '#EF4444'
+  const healthColor = getHealthColor(a.healthScore)
+  const fmtMetric = (v: number | null | undefined, suffix = '') => (v === null || v === undefined ? 'N/A' : `${v}${suffix}`)
 
   const severityBadge = (s: string) => {
     const colors: Record<string, string> = { critical: '#EF4444', high: '#F97316', medium: '#F59E0B', low: '#10B981' }
@@ -322,7 +375,7 @@ function generateReportHTML(repo: any, a: AnalysisData): string {
       ${repo.htmlUrl ? `<span><a href="${repo.htmlUrl}" target="_blank">View on GitHub →</a></span>` : ''}
     </div>
     <div class="health-badge">
-      <div><div class="health-score">${a.healthScore}</div><div class="health-label">/ 100 Health Score</div></div>
+      <div><div class="health-score">${a.healthScore !== null ? a.healthScore : 'N/A'}</div><div class="health-label">${a.healthGrade ? `Grade ${a.healthGrade} · / 100` : 'Insufficient Data'}</div></div>
       <div style="margin-left:12px">
         <div style="font-size:16px;font-weight:500;color:${healthColor}">${(a.healthTier || 'Unknown').toUpperCase()}</div>
         <div style="font-size:11px;color:#9ca3af">Overall Repository Health</div>
@@ -333,18 +386,18 @@ function generateReportHTML(repo: any, a: AnalysisData): string {
 
   ${section('Key Metrics', `
     <div class="grid2">
-      <div class="metric-box"><div class="metric-val" style="color:${a.openBugs > 0 ? '#F97316' : '#10B981'}">${a.openBugs}</div><div class="metric-lbl">Open Bugs</div></div>
-      <div class="metric-box"><div class="metric-val" style="color:${a.securityIssues > 0 ? '#EF4444' : '#10B981'}">${a.securityIssues}</div><div class="metric-lbl">Security Issues</div></div>
-      <div class="metric-box"><div class="metric-val" style="color:${a.issueCloseRate > 70 ? '#10B981' : '#F59E0B'}">${a.issueCloseRate}%</div><div class="metric-lbl">Issue Close Rate</div></div>
-      <div class="metric-box"><div class="metric-val" style="color:${a.prMergeRate > 70 ? '#10B981' : '#F59E0B'}">${a.prMergeRate}%</div><div class="metric-lbl">PR Merge Rate</div></div>
-      <div class="metric-box"><div class="metric-val">${a.totalOpenIssues}</div><div class="metric-lbl">Open Issues</div></div>
-      <div class="metric-box"><div class="metric-val">${a.totalClosedIssues}</div><div class="metric-lbl">Closed Issues</div></div>
-      <div class="metric-box"><div class="metric-val">${a.openPRs}</div><div class="metric-lbl">Open PRs</div></div>
-      <div class="metric-box"><div class="metric-val">${a.mergedPRs}</div><div class="metric-lbl">Merged PRs</div></div>
-      <div class="metric-box"><div class="metric-val">${a.recentCommits30d}</div><div class="metric-lbl">Commits / 30d</div></div>
-      <div class="metric-box"><div class="metric-val">${a.totalReleases}</div><div class="metric-lbl">Total Releases</div></div>
+      <div class="metric-box"><div class="metric-val" style="color:${(a.openBugs ?? 0) > 0 ? '#F97316' : '#10B981'}">${fmtMetric(a.openBugs)}</div><div class="metric-lbl">Open Bugs</div></div>
+      <div class="metric-box"><div class="metric-val" style="color:${(a.securityIssues ?? 0) > 0 ? '#EF4444' : '#10B981'}">${fmtMetric(a.securityIssues)}</div><div class="metric-lbl">Security Issues</div></div>
+      <div class="metric-box"><div class="metric-val" style="color:${(a.issueCloseRate ?? 0) > 70 ? '#10B981' : '#F59E0B'}">${fmtMetric(a.issueCloseRate, '%')}</div><div class="metric-lbl">Issue Close Rate</div></div>
+      <div class="metric-box"><div class="metric-val" style="color:${(a.prMergeRate ?? 0) > 70 ? '#10B981' : '#F59E0B'}">${fmtMetric(a.prMergeRate, '%')}</div><div class="metric-lbl">PR Merge Rate</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.totalOpenIssues)}</div><div class="metric-lbl">Open Issues</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.totalClosedIssues)}</div><div class="metric-lbl">Closed Issues</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.openPRs)}</div><div class="metric-lbl">Open PRs</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.mergedPRs)}</div><div class="metric-lbl">Merged PRs</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.recentCommits30d)}</div><div class="metric-lbl">Commits / 30d</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.totalReleases)}</div><div class="metric-lbl">Total Releases</div></div>
       <div class="metric-box"><div class="metric-val">${a.contributorsCount}</div><div class="metric-lbl">Contributors</div></div>
-      <div class="metric-box"><div class="metric-val">${a.staleIssues}</div><div class="metric-lbl">Stale Issues</div></div>
+      <div class="metric-box"><div class="metric-val">${fmtMetric(a.staleIssues)}</div><div class="metric-lbl">Stale Issues</div></div>
     </div>
   `)}
 
@@ -400,8 +453,8 @@ function generateReportHTML(repo: any, a: AnalysisData): string {
     ${row('Total Contributors', String(a.contributorsCount))}
     ${row('Bus Factor Risk', a.busFactor)}
     ${row('Top Contributor %', `${a.bussFactorPct}%`)}
-    ${row('Commits Last 7d', String(a.recentCommits7d))}
-    ${row('Commits Last 30d', String(a.recentCommits30d))}
+    ${row('Commits Last 7d', fmtMetric(a.recentCommits7d))}
+    ${row('Commits Last 30d', fmtMetric(a.recentCommits30d))}
   `) : ''}
 
   ${a.latestRelease ? section('Latest Release', `
@@ -409,7 +462,7 @@ function generateReportHTML(repo: any, a: AnalysisData): string {
     ${row('Name', a.latestRelease.name || a.latestRelease.tagName)}
     ${row('Published', new Date(a.latestRelease.publishedAt).toLocaleDateString())}
     ${row('Pre-release', a.latestRelease.prerelease ? 'Yes' : 'No')}
-    ${row('Total Releases', String(a.totalReleases))}
+    ${row('Total Releases', fmtMetric(a.totalReleases))}
   `) : ''}
 
   ${a.recommendations.length > 0 ? section('Action Plan & Recommendations', `
@@ -450,43 +503,58 @@ function downloadReport(repo: any, a: AnalysisData) {
 // ═══════════════════════════════════════════════════════════════════════════════
 export default function RepoAnalysis() {
   const { repoId: routeRepoId } = useParams()
-  const { selectedRepoId: contextRepoId, selectedRepo } = useRepositoryContext()
+  const { selectedRepoId: contextRepoId } = useRepositoryContext()
   const repoId = routeRepoId || contextRepoId
 
   const [analysis, setAnalysis] = useState<AnalysisData | null>(null)
   const [repoMeta, setRepoMeta] = useState<any>(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [activeTab, setActiveTab] = useState<'findings' | 'bugs' | 'security' | 'prs' | 'commits' | 'insights'>('findings')
   const [progressVisible, setProgressVisible] = useState(false)
   const [downloading, setDownloading] = useState(false)
 
-  useEffect(() => {
+  const loadAnalysisData = useCallback(async (forceRefresh = false) => {
     if (!repoId) {
+      setAnalysis(null)
+      setRepoMeta(null)
       setLoading(false)
       return
     }
-    async function load() {
-      try {
+    try {
+      if (forceRefresh) setRefreshing(true)
+      else {
         setLoading(true)
-        setError('')
-        const [detail, anal] = await Promise.all([
-          apiGet(`/repositories/${repoId}/details`),
-          apiGet(`/repositories/${repoId}/analysis`)
-        ])
-
-        if (!anal.success) { setError(anal.message || 'Analysis failed.'); return }
-        if (detail.success) setRepoMeta(detail.data?.repo || {})
-        setAnalysis(anal.data)
-        setTimeout(() => setProgressVisible(true), 500)
-      } catch {
-        setError('Could not reach backend. Make sure the server is running.')
-      } finally {
-        setLoading(false)
+        setAnalysis(null)
+        setRepoMeta(null)
       }
+      setError('')
+      const [detail, anal] = await Promise.all([
+        apiGet(`/repositories/${encodeURIComponent(repoId)}/details`).catch(() => ({ success: false })),
+        forceRefresh
+          ? apiPost(`/repositories/${encodeURIComponent(repoId)}/analysis/refresh`)
+          : apiGet(`/repositories/${encodeURIComponent(repoId)}/analysis`)
+      ])
+
+      if (!anal.success) {
+        setError(anal.message || 'Analysis failed.')
+        return
+      }
+      if (detail.success && detail.data) setRepoMeta(detail.data.repo || {})
+      setAnalysis(anal.data)
+      setTimeout(() => setProgressVisible(true), 400)
+    } catch (err: any) {
+      setError(err?.message || 'Failed to calculate repository health analysis.')
+    } finally {
+      setLoading(false)
+      setRefreshing(false)
     }
-    load()
   }, [repoId])
+
+  useEffect(() => {
+    loadAnalysisData(false)
+  }, [loadAnalysisData])
 
   if (!repoId) {
     return (
@@ -585,6 +653,30 @@ export default function RepoAnalysis() {
             </div>
           </div>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', flexShrink: 0 }}>
+            {/* Refresh Health Button */}
+            <button
+              onClick={() => loadAnalysisData(true)}
+              disabled={refreshing || loading}
+              style={{
+                display: 'flex', alignItems: 'center', gap: 8,
+                padding: '10px 16px',
+                background: 'rgba(56,189,248,0.1)',
+                border: '1px solid rgba(56,189,248,0.35)',
+                borderRadius: 10,
+                color: '#38BDF8',
+                fontFamily: 'var(--font-tech)',
+                fontSize: 11,
+                letterSpacing: '.1em',
+                textTransform: 'uppercase',
+                cursor: refreshing ? 'wait' : 'pointer',
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <RefreshCw size={14} style={{ animation: refreshing ? 'spin 1s linear infinite' : 'none' }} />
+              {refreshing ? 'Refreshing...' : 'Refresh'}
+            </button>
+
             {/* View Pipeline Button */}
             <Link
               to={`/pipeline?repoId=${repoId}`}
@@ -672,16 +764,44 @@ export default function RepoAnalysis() {
         </div>
       </div>
 
+      {/* Freshness & Unavailability Notice */}
+      {(a.freshness || (a.unavailableMetrics && a.unavailableMetrics.length > 0) || a.apiErrors) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between', marginBottom: 18, padding: '12px 16px', borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', fontFamily: 'var(--font-tech)', fontSize: 10, color: 'var(--text-muted)' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center' }}>
+            {a.freshness && (
+              <>
+                <span style={{ color: a.freshness.cached ? '#F59E0B' : '#10B981' }}>
+                  {a.freshness.cached ? '● CACHED' : '● FRESH CALCULATION'}
+                </span>
+                <span>Calculated {timeAgo(a.freshness.calculatedAt)}</span>
+                <span>
+                  Last Scan: {a.freshness.lastScanAt ? timeAgo(a.freshness.lastScanAt) : 'Not run yet'}
+                  {a.freshness.isScanOutdated ? ' (Outdated — new commits detected)' : ''}
+                </span>
+              </>
+            )}
+          </div>
+          {a.apiErrors && (
+            <span style={{ color: '#F87171' }}>
+              Partial GitHub API issue: {Object.keys(a.apiErrors).join(', ')}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Health Score + Summary Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 24, marginBottom: 32, alignItems: 'start' }}>
         {/* Health Gauge */}
-        <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 20, padding: 28, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, minWidth: 200 }}>
-          <HealthGauge score={a.healthScore} />
+        <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 20, padding: 28, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, minWidth: 210 }}>
+          <HealthGauge score={a.healthScore} grade={a.healthGrade ?? a.healthBreakdown?.grade} />
           <div style={{ textAlign: 'center' }}>
-            <div style={{ fontFamily: 'var(--font-tech)', fontSize: 11, fontWeight: 600, letterSpacing: '.12em', color: a.healthScore >= 80 ? '#10B981' : a.healthScore >= 65 ? '#F59E0B' : a.healthScore >= 45 ? '#F97316' : '#EF4444' }}>
-              {(a.healthTier || 'Unknown').toUpperCase()}
+            <div style={{ fontFamily: 'var(--font-tech)', fontSize: 11, fontWeight: 600, letterSpacing: '.12em', color: getHealthColor(a.healthScore) }}>
+              {(a.healthTier || 'Insufficient Data').toUpperCase()}
+              {(a.healthGrade ?? a.healthBreakdown?.grade) ? ` (${a.healthGrade ?? a.healthBreakdown?.grade})` : ''}
             </div>
-            <div style={{ fontFamily: 'var(--font-tech)', fontSize: 10, color: 'var(--text-dim)', marginTop: 4, letterSpacing: '.1em' }}>OVERALL HEALTH</div>
+            <div style={{ fontFamily: 'var(--font-tech)', fontSize: 10, color: 'var(--text-dim)', marginTop: 4, letterSpacing: '.1em' }}>
+              OVERALL HEALTH{a.healthBreakdown ? ` · ${a.healthBreakdown.availableDimensionsCount}/${a.healthBreakdown.totalDimensionsCount} DIMS` : ''}
+            </div>
           </div>
           {/* Severity summary */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%' }}>
@@ -701,16 +821,95 @@ export default function RepoAnalysis() {
 
         {/* Key metrics */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(130px,1fr))', gap: 14 }}>
-          <MetricCard label="Open Bugs" value={<AnimatedNumber value={a.openBugs || 0} />} color={a.openBugs > 10 ? '#EF4444' : a.openBugs > 0 ? '#F97316' : '#10B981'} icon={Bug} />
-          <MetricCard label="Security" value={<AnimatedNumber value={a.securityIssues || 0} />} color={a.securityIssues > 0 ? '#EF4444' : '#10B981'} icon={Shield} sub={a.securityIssues > 0 ? 'NEEDS ATTENTION' : 'ALL CLEAR'} />
-          <MetricCard label="Issue Close %" value={<AnimatedNumber value={a.issueCloseRate || 0} suffix="%" />} color={a.issueCloseRate > 70 ? '#10B981' : a.issueCloseRate > 40 ? '#F59E0B' : '#EF4444'} icon={CheckCircle} />
-          <MetricCard label="PR Merge %" value={<AnimatedNumber value={a.prMergeRate || 0} suffix="%" />} color={a.prMergeRate > 70 ? '#10B981' : '#F59E0B'} icon={GitPullRequest} />
-          <MetricCard label="Commits/30d" value={<AnimatedNumber value={a.recentCommits30d || 0} />} color={a.recentCommits30d > 10 ? '#10B981' : '#F59E0B'} icon={Activity} />
-          <MetricCard label="Stale Issues" value={<AnimatedNumber value={a.staleIssues || 0} />} color={a.staleIssues > 10 ? '#EF4444' : a.staleIssues > 0 ? '#F59E0B' : '#10B981'} icon={Clock} />
-          <MetricCard label="Stale PRs" value={<AnimatedNumber value={a.stalePRs || 0} />} color={a.stalePRs > 0 ? '#F59E0B' : '#10B981'} icon={GitPullRequest} />
-          <MetricCard label="Releases" value={<AnimatedNumber value={a.totalReleases || 0} />} color="#38BDF8" icon={Package} sub={a.latestRelease ? `LATEST: ${a.latestRelease.tagName}` : 'NO RELEASES YET'} />
+          <MetricCard
+            label="Open Bugs"
+            value={a.openBugs !== null && a.openBugs !== undefined ? <AnimatedNumber value={a.openBugs} /> : 'N/A'}
+            color={a.openBugs === null ? '#94A3B8' : a.openBugs > 10 ? '#EF4444' : a.openBugs > 0 ? '#F97316' : '#10B981'}
+            icon={Bug}
+            sub={a.openBugs === null ? 'UNAVAILABLE' : undefined}
+          />
+          <MetricCard
+            label="Security"
+            value={a.securityIssues !== null && a.securityIssues !== undefined ? <AnimatedNumber value={a.securityIssues} /> : 'N/A'}
+            color={a.securityIssues === null ? '#94A3B8' : a.securityIssues > 0 ? '#EF4444' : '#10B981'}
+            icon={Shield}
+            sub={a.securityIssues === null ? 'SCAN REQUIRED' : a.securityIssues > 0 ? 'NEEDS ATTENTION' : 'ALL CLEAR'}
+          />
+          <MetricCard
+            label="Issue Close %"
+            value={a.issueCloseRate !== null && a.issueCloseRate !== undefined ? <AnimatedNumber value={a.issueCloseRate} suffix="%" /> : 'N/A'}
+            color={a.issueCloseRate === null ? '#94A3B8' : a.issueCloseRate > 70 ? '#10B981' : a.issueCloseRate > 40 ? '#F59E0B' : '#EF4444'}
+            icon={CheckCircle}
+            sub={a.issueCloseRate === null ? 'NO ISSUES / N/A' : undefined}
+          />
+          <MetricCard
+            label="PR Merge %"
+            value={a.prMergeRate !== null && a.prMergeRate !== undefined ? <AnimatedNumber value={a.prMergeRate} suffix="%" /> : 'N/A'}
+            color={a.prMergeRate === null ? '#94A3B8' : a.prMergeRate > 70 ? '#10B981' : '#F59E0B'}
+            icon={GitPullRequest}
+            sub={a.prMergeRate === null ? 'NO PRS / N/A' : undefined}
+          />
+          <MetricCard
+            label="Commits/30d"
+            value={a.recentCommits30d !== null && a.recentCommits30d !== undefined ? <AnimatedNumber value={a.recentCommits30d} /> : 'N/A'}
+            color={a.recentCommits30d === null ? '#94A3B8' : a.recentCommits30d > 10 ? '#10B981' : '#F59E0B'}
+            icon={Activity}
+            sub={a.recentCommits30d === null ? 'UNAVAILABLE' : undefined}
+          />
+          <MetricCard
+            label="Stale Issues"
+            value={a.staleIssues !== null && a.staleIssues !== undefined ? <AnimatedNumber value={a.staleIssues} /> : 'N/A'}
+            color={a.staleIssues === null ? '#94A3B8' : a.staleIssues > 10 ? '#EF4444' : a.staleIssues > 0 ? '#F59E0B' : '#10B981'}
+            icon={Clock}
+            sub={a.staleIssues === null ? 'UNAVAILABLE' : '90+ DAYS IDLE'}
+          />
+          <MetricCard
+            label="Stale PRs"
+            value={a.stalePRs !== null && a.stalePRs !== undefined ? <AnimatedNumber value={a.stalePRs} /> : 'N/A'}
+            color={a.stalePRs === null ? '#94A3B8' : a.stalePRs > 0 ? '#F59E0B' : '#10B981'}
+            icon={GitPullRequest}
+            sub={a.stalePRs === null ? 'UNAVAILABLE' : '90+ DAYS IDLE'}
+          />
+          <MetricCard
+            label="Releases"
+            value={a.totalReleases !== null && a.totalReleases !== undefined ? <AnimatedNumber value={a.totalReleases} /> : 'N/A'}
+            color={a.totalReleases === null ? '#94A3B8' : '#38BDF8'}
+            icon={Package}
+            sub={a.totalReleases === null ? 'UNAVAILABLE' : a.latestRelease ? `LATEST: ${a.latestRelease.tagName}` : 'NO RELEASES YET'}
+          />
         </div>
       </div>
+
+      {/* Health Dimensions Breakdown (Transparent Formula Weights) */}
+      {a.healthBreakdown?.dimensions && (
+        <div className="s-spotlight" style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 18, padding: 24, marginBottom: 20 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 16 }}>
+            <h2 style={{ fontFamily: 'var(--font-serif)', fontSize: 18, fontWeight: 400, color: 'var(--text)', margin: 0 }}>
+              Health Dimensions &amp; Formula Breakdown
+            </h2>
+            <span style={{ fontFamily: 'var(--font-tech)', fontSize: 10, color: 'var(--text-dim)', letterSpacing: '.08em' }}>
+              A: 90–100 · B: 80–89 · C: 70–79 · D: 60–69 · F: &lt;60 (NORMALIZED OVER AVAILABLE METRICS)
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(260px,1fr))', gap: 12 }}>
+            {Object.values(a.healthBreakdown.dimensions).map((dim) => (
+              <div key={dim.key} style={{ padding: '12px 14px', borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span style={{ fontFamily: 'var(--font-tech)', fontSize: 11, color: 'var(--text)', fontWeight: 600 }}>
+                    {dim.label} ({Math.round(dim.weight * 100)}%)
+                  </span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 13, fontWeight: 700, color: dim.available ? getHealthColor(dim.score) : '#94A3B8' }}>
+                    {dim.available && dim.score !== null ? `${dim.score}/100` : 'Unavailable'}
+                  </span>
+                </div>
+                <div style={{ fontFamily: 'var(--font-sans)', fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                  {dim.available ? (dim.formula || dim.source) : (dim.reason || 'Insufficient data')}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Language Breakdown */}
       {(a.langBreakdown || []).length > 0 && (

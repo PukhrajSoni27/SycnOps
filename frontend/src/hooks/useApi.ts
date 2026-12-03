@@ -4,6 +4,8 @@ import {
   fetchRepositories,
   fetchDashboard,
   fetchPullRequests,
+  fetchPullRequestsWithMeta,
+  fetchGitHubAccountStatus,
   fetchIssues,
   fetchAnalytics,
 
@@ -22,6 +24,10 @@ import {
   fetchRepoAnalysisPipeline,
 
   runRepoAnalysisPipeline,
+
+  fetchCodeFlowGraph,
+
+  rescanCodeFlow,
 
   fetchCodeFlowOperations,
 
@@ -95,7 +101,27 @@ export function useDashboardQuery(repoId?: string | number) {
 export function usePullRequestsQuery(repoId?: string | number) {
   return useQuery({
     queryKey: ['pull-requests', repoId],
-    queryFn: () => fetchPullRequests(repoId)
+    queryFn: () => fetchPullRequests(repoId),
+    retry: false
+  })
+}
+
+export function usePullRequestsWithMetaQuery(repoId?: string | number, enabled = true) {
+  return useQuery({
+    queryKey: ['pull-requests-meta', repoId],
+    queryFn: () => fetchPullRequestsWithMeta(repoId),
+    enabled,
+    retry: false
+  })
+}
+
+export function useGitHubAccountStatusQuery() {
+  const hasToken = typeof window !== 'undefined' && Boolean(localStorage.getItem('sycnops_token'))
+  return useQuery({
+    queryKey: ['github-account-status'],
+    queryFn: fetchGitHubAccountStatus,
+    enabled: hasToken,
+    retry: false
   })
 }
 
@@ -223,6 +249,14 @@ export function useImportRepositoryMutation() {
 
       queryClient.invalidateQueries({ queryKey: ['pull-requests'] })
 
+      queryClient.invalidateQueries({ queryKey: ['pull-requests-meta'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-graph'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-operations'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-trace'] })
+
       queryClient.invalidateQueries({ queryKey: ['issues'] })
 
       queryClient.invalidateQueries({ queryKey: ['analytics'] })
@@ -261,6 +295,14 @@ export function useDeleteRepositoryMutation() {
 
       queryClient.invalidateQueries({ queryKey: ['pull-requests'] })
 
+      queryClient.invalidateQueries({ queryKey: ['pull-requests-meta'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-graph'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-operations'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-trace'] })
+
       queryClient.invalidateQueries({ queryKey: ['issues'] })
 
       queryClient.invalidateQueries({ queryKey: ['analytics'] })
@@ -295,6 +337,14 @@ export function useDeleteAllRepositoriesMutation() {
 
       queryClient.invalidateQueries({ queryKey: ['pull-requests'] })
 
+      queryClient.invalidateQueries({ queryKey: ['pull-requests-meta'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-graph'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-operations'] })
+
+      queryClient.invalidateQueries({ queryKey: ['code-flow-trace'] })
+
       queryClient.invalidateQueries({ queryKey: ['issues'] })
 
       queryClient.invalidateQueries({ queryKey: ['analytics'] })
@@ -313,19 +363,42 @@ export function useDeleteAllRepositoriesMutation() {
 
 
 
+export function useCodeFlowGraphQuery(repoId?: string | number) {
+  return useQuery({
+    queryKey: ['code-flow-graph', repoId],
+    queryFn: () => fetchCodeFlowGraph(repoId!),
+    enabled: Boolean(repoId),
+    retry: false
+  })
+}
+
+export function useRescanCodeFlowMutation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (repoId: string | number) => rescanCodeFlow(repoId),
+    onSuccess: (data, repoId) => {
+      queryClient.setQueryData(['code-flow-graph', repoId], data)
+      queryClient.invalidateQueries({ queryKey: ['code-flow-operations', repoId] })
+      queryClient.invalidateQueries({ queryKey: ['code-flow-trace'] })
+    }
+  })
+}
+
 export function useCodeFlowOperationsQuery(repoId?: string | number) {
   return useQuery({
     queryKey: ['code-flow-operations', repoId],
-    queryFn: () => fetchCodeFlowOperations(repoId),
-    enabled: Boolean(repoId)
+    queryFn: () => fetchCodeFlowOperations(repoId!),
+    enabled: Boolean(repoId),
+    retry: false
   })
 }
 
 export function useCodeFlowTraceQuery(operationId: string, repoId?: string | number) {
   return useQuery({
     queryKey: ['code-flow-trace', operationId, repoId],
-    queryFn: () => fetchCodeFlowTrace(operationId, repoId),
-    enabled: Boolean(operationId && repoId)
+    queryFn: () => fetchCodeFlowTrace(operationId, repoId!),
+    enabled: Boolean(operationId && repoId),
+    retry: false
   })
 }
 
